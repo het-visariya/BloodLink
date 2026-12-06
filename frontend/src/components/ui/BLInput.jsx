@@ -16,6 +16,7 @@ const BLInput = React.forwardRef(function BLInput(
     type = "text",
     className,
     containerClassName,
+    forceShowError = false,
     "data-testid": testId,
     onBlur,
     ...rest
@@ -29,7 +30,7 @@ const BLInput = React.forwardRef(function BLInput(
   const isPassword = type === "password";
   const effectiveType = isPassword && showPassword ? "text" : type;
 
-  const showError = Boolean(error) && (touched || rest.forceShowError);
+  const showError = Boolean(error) && (touched || forceShowError);
 
   return (
     <div className={cn("flex flex-col gap-1.5", containerClassName)}>

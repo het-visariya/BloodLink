@@ -57,9 +57,12 @@ export default function Navbar({ variant }) {
   const roleLinks = user ? ROLE_LINKS[user.role] || [] : [];
 
   async function handleLogout() {
+    // Navigate to the public landing FIRST. If we logged out before navigating,
+    // RouteGuard would see a null user on the current role route and redirect
+    // to /login?from=<role> before our navigate('/') could run.
+    navigate("/", { replace: true });
     await logout();
     toast.info("You are logged out.");
-    navigate("/");
   }
 
   function scrollToId(id) {

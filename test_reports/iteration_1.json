@@ -1,0 +1,53 @@
+{
+  "summary": "Frontend-only test of BloodLink Landing/Login/Register/404/route guards/logout using Playwright against the public URL. 10 feature groups tested. 8 pass fully. 2 fail: (1) Logout from a role page lands on /login?from=/<role> instead of '/'. (2) Under /login?fail=1 the alert says 'We could not sign you in. Please try again.', not the expected 'Email or password is incorrect.'. Found minor issues too: 'Choose a city.' shows on first render of Register (before the user does anything), a React unknown-prop console error for forceShowError, and the wrong-role info toast fires twice in dev.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "Navbar handleLogout (components/layout/Navbar.jsx ~L59)", "issue": "After demo login on /admin (same for any role route), avatar -> Log out ends on /login?from=%2Fadmin instead of '/'. The public nav Log in/Get started buttons are not shown because the user is on the login page. RCA: `await logout()` calls setUser(null), so the RouteGuard around the current role page re-renders as logged out and runs <Navigate to=/login?from=...> before navigate('/') runs. Navbar is also inside RoleHome, so it unmounts and its navigate('/') does nothing. Fix: call navigate('/') (or navigate('/', {replace:true})) BEFORE awaiting logout, or do the redirect in AuthProvider. Another option is a 'loggingOut' flag that RouteGuard respects.", "selector": "[data-testid='nav-menu-logout']", "priority": "HIGH"},
+      {"component": "Login ?fail=1 error copy (services/api/index.js L424)", "issue": "The spec says /login?fail=1 + 'Use demo account' should show the rose alert 'Email or password is incorrect.'. The alert box does appear but the text is 'We could not sign you in. Please try again.', because shouldFail() throws that message. Either change the mock message or update the spec.", "selector": "[data-testid='login-cred-error']", "priority": "MEDIUM"},
+      {"component": "Register BLSelect city", "issue": "'Choose a city.' error and the red border show on first load of /register, before the user touches anything. BLSelect shows the error whenever `error` is truthy and has no touched/forceShowError logic, while BLInput does. This is inconsistent with the rule 'errors show after touch or on submit'.", "selector": "[data-testid='register-city'], [data-testid='register-donor-city']", "priority": "MEDIUM"},
+      {"component": "BLInput", "issue": "forceShowError is read from ...rest but never removed, so it is spread onto the <input> DOM element. This causes the console error 'React does not recognize the forceShowError prop on a DOM element'. Destructure forceShowError out of the props.", "selector": "input[data-testid^='login-'], input[data-testid^='register-']", "priority": "LOW"},
+      {"component": "RouteGuard wrong-role toast", "issue": "Logged in as donor and visiting /hospital shows the info toast 'That page is for a different role.' twice (2 toast-info elements). The likely cause is the React.StrictMode double effect in dev, but there is no guard (e.g. a ref) to stop duplicate toasts.", "selector": "[data-testid='toast-info']", "priority": "LOW"}
+    ],
+    "integration_issues": [
+      {"flow": "Logout", "issue": "Redirect goes to /login?from=/<role> instead of the landing page (see ui_bugs).", "affected_selectors": ["nav-avatar-btn", "nav-menu-logout", "nav-login-btn", "nav-register-btn"]}
+    ],
+    "design_issues": [
+      {"screen": "Register (donor)", "issues": ["'Date of last donation' uses the browser's native date picker (input type=date) instead of a styled calendar component."]},
+      {"screen": "NotFound", "issues": ["A <button> is nested inside a <Link> (a > button): invalid interactive nesting and a double tab stop. Use Link styled as a button, or a button with an onClick navigate."]}
+    ]
+  },
+  "passed_tests": [
+    "Landing: no horizontal overflow at 375/768/1280. Hero title 'Find the right blood, faster.' is visible. 'Raise a blood request' goes to /login?role=hospital. 'I am a blood bank' goes to /login?role=bank and the bank chip is preselected. 'Get started' goes to /register. The 4 public nav links click without errors. footer-reset-demo is present.",
+    "/favicon.svg returns 200, content-type image/svg+xml, drop-mark SVG. index.html has link rel=icon.",
+    "Register Donor: name/email/password/confirm, O+ chip, city, phone, then submit lands on /donor.",
+    "Register Hospital: 'Hospital name' label shows, plus city/address/contact phone fields. Submit shows the pending card 'Your account is waiting for verification'. 'Back to login' goes to /login.",
+    "Login validation: 'Enter a valid email address.', 'Enter your password.', and 'Email or password is incorrect.' for wrong credentials. The Show/Hide toggle switches type password -> text -> password.",
+    "Demo login for hospital/bank/donor/admin reaches /hospital, /bank, /donor, /admin.",
+    "Logged out, /hospital redirects to /login?from=%2Fhospital. As donor, /hospital redirects to /donor with the info toast 'That page is for a different role.'",
+    "/some-nonsense-path redirects to /404 with 'Page not found'. 'Go to home' goes to /.",
+    "/?fail=1 landing renders without crashing. No page errors."
+  ],
+  "test_report_links": [],
+  "action_items": [
+    "Fix logout redirect: navigate('/') before awaiting logout, or handle it so RouteGuard doesn't redirect to /login?from=...",
+    "Align the ?fail=1 login error copy with the spec ('Email or password is incorrect.') or update the spec",
+    "BLSelect: only show the error after touch/submit (add forceShowError + touched handling, and pass forceShowError={showErrors} from Register)",
+    "BLInput: destructure forceShowError so it is not passed to the DOM",
+    "RouteGuard: stop the duplicate wrong-role toast (useRef guard)",
+    "NotFound: avoid button nested in a Link"
+  ],
+  "critical_code_review_comments": [
+    "Navbar.handleLogout ordering causes a RouteGuard race (HIGH).",
+    "BLSelect has no touched state, so validation errors show on initial render.",
+    "BLInput leaks the forceShowError prop to the DOM.",
+    "services/api/index.js is 817 lines; consider splitting by domain (auth, requests, bank, admin)."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "N/A (no backend)", "frontend": "80% (8/10 feature groups fully passing)"},
+  "test_credentials": "/app/memory/test_credentials.md is empty. Used the demo accounts from the request (hospital|bank|donor|admin@demo.bloodlink / demo1234), which work.",
+  "seed_data_creation": "Registered TEST_Hospital <ts> / TEST_Donor <ts> users. They exist only in the Playwright browser's localStorage, which is discarded with the browser context. No shared data touched.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Frontend-only app with a mock api in localStorage (keys bloodlink.demoState.v1, bloodlink.currentUser.v1). Desktop blood-group chip testids are register-blood-group-desktop-opt-<GROUP>; mobile ones are register-blood-group-opt-<GROUP>. Retest: logout lands on '/', the ?fail=1 copy, and no initial 'Choose a city.' error."
+}

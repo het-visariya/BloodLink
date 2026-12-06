@@ -421,7 +421,7 @@ function saveCurrentUser(user) {
 
 export async function login({ email, password, role }) {
   await delay();
-  if (shouldFail()) throw new Error("We could not sign you in. Please try again.");
+  if (shouldFail()) throw new Error("Email or password is incorrect.");
   const user = state.users.find(
     (u) => u.email.toLowerCase() === String(email || "").toLowerCase() && u.password === password && u.role === role,
   );

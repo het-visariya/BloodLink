@@ -1,9 +1,11 @@
-import React, { useId } from "react";
+import React, { useId, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 /**
  * BloodLink native <select> wrapper. Matches BLInput visual language.
+ * Errors show after the field is touched (blur) or when forceShowError is true
+ * (e.g. on submit) — never on first render.
  */
 const BLSelect = React.forwardRef(function BLSelect(
   {
@@ -18,6 +20,8 @@ const BLSelect = React.forwardRef(function BLSelect(
     containerClassName,
     value,
     onChange,
+    onBlur,
+    forceShowError = false,
     "data-testid": testId,
     ...rest
   },
@@ -25,7 +29,8 @@ const BLSelect = React.forwardRef(function BLSelect(
 ) {
   const autoId = useId();
   const fieldId = id || autoId;
-  const hasError = Boolean(error);
+  const [touched, setTouched] = useState(false);
+  const showError = Boolean(error) && (touched || forceShowError);
   return (
     <div className={cn("flex flex-col gap-1.5", containerClassName)}>
       {label && (
@@ -45,12 +50,16 @@ const BLSelect = React.forwardRef(function BLSelect(
           id={fieldId}
           value={value ?? ""}
           onChange={onChange}
+          onBlur={(e) => {
+            setTouched(true);
+            if (onBlur) onBlur(e);
+          }}
           data-testid={testId}
-          aria-invalid={hasError || undefined}
+          aria-invalid={showError || undefined}
           className={cn(
             "h-11 w-full appearance-none rounded-[10px] bg-[var(--bl-surface)] px-3 pr-10 text-base text-[var(--bl-text-primary)]",
             "border bl-transition",
-            hasError
+            showError
               ? "border-[var(--bl-critical-fg)]"
               : "border-[var(--bl-border)]",
             "focus:outline-none focus:border-[var(--bl-primary)]",
@@ -76,7 +85,7 @@ const BLSelect = React.forwardRef(function BLSelect(
           strokeWidth={1.5}
         />
       </div>
-      {hasError ? (
+      {showError ? (
         <p role="alert" className="text-[13px] text-[var(--bl-critical-fg)]">
           {error}
         </p>

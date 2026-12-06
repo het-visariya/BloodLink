@@ -236,6 +236,7 @@ export default function Register() {
                 onChange={(e) => update({ city: e.target.value })}
                 options={CITIES}
                 error={errors.city}
+                forceShowError={showErrors}
                 data-testid="register-city"
               />
               <BLInput
@@ -295,6 +296,7 @@ export default function Register() {
                 onChange={(e) => update({ city: e.target.value })}
                 options={CITIES}
                 error={errors.city}
+                forceShowError={showErrors}
                 data-testid="register-donor-city"
               />
               <BLInput
