@@ -39,10 +39,13 @@ from starlette.middleware.cors import CORSMiddleware
 ROOT = Path(__file__).parent
 load_dotenv(ROOT / ".env")
 
-JWT_SECRET = os.environ.get("JWT_SECRET", "bloodlink-dev-secret-change-me")
+JWT_SECRET = os.environ.get("JWT_SECRET") or (_ for _ in ()).throw(RuntimeError("JWT_SECRET is required"))
 JWT_ALG = "HS256"
 JWT_TTL_HOURS = 24 * 7
-CRON_SECRET = os.environ.get("WEBHOOK_CRON_SECRET", "bloodlink-cron-dev-secret")
+CRON_SECRET = os.environ.get("WEBHOOK_CRON_SECRET") or (_ for _ in ()).throw(RuntimeError("WEBHOOK_CRON_SECRET is required"))
+# SEED_DEMO_DATA=true turns on the seeded demo accounts + records. Always
+# turn it OFF in production once you have real admins.
+SEED_DEMO_DATA = os.environ.get("SEED_DEMO_DATA", "false").lower() in ("1", "true", "yes")
 
 CRITICAL_ACCEPT_WINDOW_SECONDS = 600
 DONOR_WAIT_DAYS = 90
@@ -488,6 +491,10 @@ async def send_to_bank(rid: str, bankId: str = Body(..., embed=True),
                       user: dict = Depends(require_role("hospital"))):
     req = await db.requests.find_one({"id": rid, "hospitalId": user["id"]})
     if not req: raise HTTPException(404, "Request not found.")
+    if req["status"] not in ("REQUESTED", "MATCHED_NOTIFIED"):
+        raise HTTPException(409, "This request can no longer be edited.")
+    if not await db.banks.find_one({"id": bankId}, {"_id": 1}):
+        raise HTTPException(404, "Bank not found.")
     req["assignedBankId"] = bankId
     push_status(req, "MATCHED_NOTIFIED", "System")
     await db.requests.replace_one({"id": rid}, req)
@@ -502,11 +509,15 @@ async def send_to_bank(rid: str, bankId: str = Body(..., embed=True),
 async def get_request(rid: str, user: dict = Depends(current_user)):
     req = await db.requests.find_one({"id": rid})
     if not req: raise HTTPException(404, "Request not found.")
-    if user["role"] == "hospital" and req["hospitalId"] != user["id"]:
+    role = user["role"]
+    if role == "hospital" and req["hospitalId"] != user["id"]:
         raise HTTPException(403, "Not allowed.")
-    if user["role"] == "bank" and req.get("assignedBankId") != user.get("bankId"):
+    if role == "bank" and req.get("assignedBankId") != user.get("bankId"):
         if user.get("bankId") not in req.get("alertedBankIds", []):
             raise HTTPException(403, "Not allowed.")
+    if role == "donor":
+        # Donors see requests only via their nearby/history views, not by id.
+        raise HTTPException(403, "Not allowed.")
     return req_doc_safe(req)
 
 @api.get("/requests")
@@ -515,13 +526,17 @@ async def list_requests(
     status: Optional[str] = None, user: dict = Depends(current_user),
 ):
     q: Dict[str, Any] = {}
-    if user["role"] == "hospital":
+    role = user["role"]
+    if role == "hospital":
         q["hospitalId"] = user["id"]
-    elif user["role"] == "bank":
+    elif role == "bank":
         q["assignedBankId"] = user.get("bankId")
-    else:
+    elif role == "admin":
         if hospitalId: q["hospitalId"] = hospitalId
         if bankId: q["assignedBankId"] = bankId
+    else:
+        # Donors: use /donors/{id}/nearby for an identity-stripped view.
+        raise HTTPException(403, "Not allowed.")
     if status: q["status"] = status
     rows = await db.requests.find(q, {"_id": 0}).sort("createdAt", -1).to_list(500)
     return rows
@@ -552,6 +567,14 @@ async def update_request(rid: str, patch: UpdateRequestIn,
     if req["status"] != "REQUESTED":
         raise HTTPException(409, "This request can no longer be edited.")
     updates = {k: v for k, v in patch.model_dump(exclude_unset=True).items() if v is not None}
+    if "bloodGroup" in updates and updates["bloodGroup"] not in BLOOD_GROUPS:
+        raise HTTPException(400, "Invalid blood group.")
+    if "component" in updates and updates["component"] not in COMPONENTS:
+        raise HTTPException(400, "Invalid component.")
+    if "urgency" in updates and updates["urgency"] not in URGENCIES:
+        raise HTTPException(400, "Invalid urgency.")
+    if "units" in updates and not (1 <= int(updates["units"]) <= 50):
+        raise HTTPException(400, "Units must be between 1 and 50.")
     await db.requests.update_one({"id": rid}, {"$set": updates})
     req = await db.requests.find_one({"id": rid})
     await emit_request_update(req_doc_safe(req))
@@ -649,6 +672,11 @@ async def bank_decline(rid: str, user: dict = Depends(require_role("bank"))):
 
 @api.get("/banks/{bid}/summary")
 async def bank_summary(bid: str, user: dict = Depends(current_user)):
+    # Private inventory: only the owning bank or an admin may view counts.
+    if user["role"] == "bank" and user.get("bankId") != bid:
+        raise HTTPException(403, "Not allowed.")
+    if user["role"] not in ("bank", "admin"):
+        raise HTTPException(403, "Not allowed.")
     bank = await db.banks.find_one({"id": bid}, {"_id": 0})
     if not bank: raise HTTPException(404, "Bank not found.")
     counts = {g: 0 for g in BLOOD_GROUPS}
@@ -805,8 +833,36 @@ async def donor_accept(did: str, rid: str, user: dict = Depends(require_role("do
     if user["id"] != did: raise HTTPException(403, "Not allowed.")
     req = await db.requests.find_one({"id": rid})
     if not req: raise HTTPException(404, "Request not found.")
+    # Only reveal hospital contact if this request was actually escalated to
+    # donors AND this donor is eligible to see it: opted-in, group-compatible,
+    # within radius of the hospital, and still in an actionable status.
+    if not req.get("escalatedToDonors"):
+        raise HTTPException(403, "This request has not been escalated to donors.")
+    if req.get("status") in ("FULFILLED", "CANCELLED", "DISPATCHED"):
+        raise HTTPException(409, "This request can no longer be edited.")
+    if not user.get("availableForAlerts"):
+        raise HTTPException(403, "You are not opted in for donor alerts.")
+    donor_group = user.get("bloodGroup")
+    req_group = req.get("bloodGroup")
+    if donor_group and req_group and donor_group != req_group:
+        if donor_group not in RED_CELL_COMPAT.get(req_group, []):
+            raise HTTPException(403, "Your blood group is not compatible with this request.")
+    # Distance check: donor must be within DONOR_ESCALATION_RADIUS_KM of the hospital.
     hosp = await db.users.find_one({"id": req["hospitalId"]})
-    await db.requests.update_one({"id": rid}, {"$set": {"escalatedToDonors": True}})
+    if not hosp: raise HTTPException(404, "Request not found.")
+    h_loc = hosp.get("hospitalLoc")
+    if h_loc and user.get("hospitalLoc"):
+        near = await db.users.count_documents({
+            "id": user["id"],
+            "hospitalLoc": {
+                "$nearSphere": {
+                    "$geometry": h_loc,
+                    "$maxDistance": DONOR_ESCALATION_RADIUS_KM * 1000,
+                },
+            },
+        })
+        if not near:
+            raise HTTPException(403, "You are outside this request's donor radius.")
     await _notify(req["hospitalId"], "A donor has accepted your request.")
     return {"hospital": {"name": hosp["name"], "address": hosp.get("address", ""),
                          "phone": hosp.get("contactPhone", "")}}
@@ -887,6 +943,8 @@ async def admin_users(role: Optional[str] = None, city: Optional[str] = None,
 async def admin_reset_demo(user: dict = Depends(require_role("admin"))):
     # Explicit admin action only. Hard delete is scoped to BloodLink's own
     # demo collections — never drops the database or runs on unrelated data.
+    if not SEED_DEMO_DATA:
+        raise HTTPException(403, "Demo reset is disabled in this environment.")
     await _wipe_and_seed()
     return {"ok": True}
 
@@ -1166,9 +1224,11 @@ app.add_middleware(
 @app.on_event("startup")
 async def on_startup():
     await ensure_indexes()
-    if await db.banks.count_documents({}) == 0:
-        logger.info("Seeding BloodLink demo data...")
+    if SEED_DEMO_DATA and await db.banks.count_documents({}) == 0:
+        logger.info("Seeding BloodLink demo data (SEED_DEMO_DATA=true)...")
         await _seed()
+    elif not SEED_DEMO_DATA:
+        logger.info("SEED_DEMO_DATA is off — no demo accounts will be created.")
 
 @app.on_event("shutdown")
 async def on_shutdown():
