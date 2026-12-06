@@ -385,6 +385,27 @@ function saveState(state) {
 
 let state = loadState();
 
+// On module load, resume demo-side simulation for any in-flight requests so a
+// page refresh doesn't strand them at "Waiting for a blood bank to accept.".
+// Defer to a microtask so the const bindings used by scheduleDemoAcceptance
+// (`scheduled`) have been initialised by the time we call it.
+function resumeInFlightSchedules() {
+  for (const req of state.requests) {
+    if (
+      req.assignedBankId &&
+      [
+        REQUEST_STATUS.MATCHED_NOTIFIED,
+        REQUEST_STATUS.ACCEPTED_RESERVED,
+        REQUEST_STATUS.DISPATCHED,
+      ].includes(req.status)
+    ) {
+      const bank = state.banks.find((b) => b.id === req.assignedBankId);
+      if (bank) scheduleDemoAcceptance(req.id, bank);
+    }
+  }
+}
+Promise.resolve().then(resumeInFlightSchedules);
+
 export function resetDemoData() {
   state = seed();
   saveState(state);
@@ -677,19 +698,8 @@ const scheduled = new Set();
 function scheduleDemoAcceptance(requestId, bank) {
   if (scheduled.has(requestId)) return;
   scheduled.add(requestId);
-  const acceptIn = 3500 + Math.random() * 3500; // 3.5 – 7s
-  setTimeout(() => {
-    const req = state.requests.find((r) => r.id === requestId);
-    if (!req || req.status !== REQUEST_STATUS.MATCHED_NOTIFIED) {
-      scheduled.delete(requestId);
-      return;
-    }
-    // Reserve bags.
-    const reserved = reserveBagsForRequest(req, bank.id);
-    req.reservedBagIds = reserved.map((b) => b.id);
-    pushStatus(req, REQUEST_STATUS.ACCEPTED_RESERVED, bank.name);
-    saveState(state);
-    // Schedule dispatch, then fulfilment, for a full timeline demo.
+
+  const scheduleDispatch = () => {
     setTimeout(() => {
       const r2 = state.requests.find((r) => r.id === requestId);
       if (!r2 || r2.status !== REQUEST_STATUS.ACCEPTED_RESERVED) {
@@ -698,18 +708,50 @@ function scheduleDemoAcceptance(requestId, bank) {
       }
       pushStatus(r2, REQUEST_STATUS.DISPATCHED, bank.name);
       saveState(state);
-      setTimeout(() => {
-        const r3 = state.requests.find((r) => r.id === requestId);
-        if (!r3 || r3.status !== REQUEST_STATUS.DISPATCHED) {
-          scheduled.delete(requestId);
-          return;
-        }
-        pushStatus(r3, REQUEST_STATUS.FULFILLED, "Hospital");
-        saveState(state);
-        scheduled.delete(requestId);
-      }, 10000 + Math.random() * 5000);
+      scheduleFulfilment();
     }, 8000 + Math.random() * 4000);
-  }, acceptIn);
+  };
+  const scheduleFulfilment = () => {
+    setTimeout(() => {
+      const r3 = state.requests.find((r) => r.id === requestId);
+      if (!r3 || r3.status !== REQUEST_STATUS.DISPATCHED) {
+        scheduled.delete(requestId);
+        return;
+      }
+      pushStatus(r3, REQUEST_STATUS.FULFILLED, "Hospital");
+      saveState(state);
+      scheduled.delete(requestId);
+    }, 10000 + Math.random() * 5000);
+  };
+
+  const now = state.requests.find((r) => r.id === requestId);
+  if (!now) {
+    scheduled.delete(requestId);
+    return;
+  }
+  // Pick up from wherever the request currently is.
+  if (now.status === REQUEST_STATUS.MATCHED_NOTIFIED) {
+    const acceptIn = 3500 + Math.random() * 3500;
+    setTimeout(() => {
+      const req = state.requests.find((r) => r.id === requestId);
+      if (!req || req.status !== REQUEST_STATUS.MATCHED_NOTIFIED) {
+        scheduled.delete(requestId);
+        return;
+      }
+      if (!req.assignedBankId) req.assignedBankId = bank.id;
+      const reserved = reserveBagsForRequest(req, req.assignedBankId);
+      req.reservedBagIds = reserved.map((b) => b.id);
+      pushStatus(req, REQUEST_STATUS.ACCEPTED_RESERVED, bank.name);
+      saveState(state);
+      scheduleDispatch();
+    }, acceptIn);
+  } else if (now.status === REQUEST_STATUS.ACCEPTED_RESERVED) {
+    scheduleDispatch();
+  } else if (now.status === REQUEST_STATUS.DISPATCHED) {
+    scheduleFulfilment();
+  } else {
+    scheduled.delete(requestId);
+  }
 }
 
 function reserveBagsForRequest(req, bankId) {
@@ -815,6 +857,219 @@ export async function getHospitalStats(hospitalId) {
 
 export function subscribeToRequest(requestId, cb) {
   return emitter.on(`request:${requestId}`, cb);
+}
+
+// ---------- bank stats & user-driven acceptance (bank role) ----------
+
+export async function getBankStats(bankId) {
+  await delay(150, 300);
+  if (shouldFail()) throw new Error("We could not load your stats.");
+  const bags = state.bags.filter((b) => b.bankId === bankId);
+  const available = bags.filter((b) => b.status === BAG_STATUS.AVAILABLE).length;
+  const reserved = bags.filter((b) => b.status === BAG_STATUS.RESERVED).length;
+  const expiringSoon = bags.filter(
+    (b) => b.status === BAG_STATUS.AVAILABLE && isExpiringSoon(b.expiresOn),
+  ).length;
+  const incoming = state.requests.filter(
+    (r) =>
+      r.assignedBankId === bankId && r.status === REQUEST_STATUS.MATCHED_NOTIFIED,
+  ).length;
+  // Earliest-expiring up to 5 bags
+  const expiringList = bags
+    .filter((b) => b.status === BAG_STATUS.AVAILABLE && isExpiringSoon(b.expiresOn))
+    .sort((a, b) => new Date(a.expiresOn) - new Date(b.expiresOn))
+    .slice(0, 5);
+  return { available, reserved, expiringSoon, incoming, expiringList };
+}
+
+// Return the earliest-expiry available bags that match group+component.
+export function pickBagsFEFO(bankId, bloodGroup, component, units) {
+  return state.bags
+    .filter(
+      (b) =>
+        b.bankId === bankId &&
+        b.bloodGroup === bloodGroup &&
+        b.component === component &&
+        b.status === BAG_STATUS.AVAILABLE,
+    )
+    .sort((a, b) => new Date(a.expiresOn) - new Date(b.expiresOn))
+    .slice(0, units);
+}
+
+/**
+ * Bank clicks "Accept". This is distinct from the demo simulation: it
+ * reserves the earliest-expiry bags, sets the assigned bank, and advances
+ * the request. If the request is already accepted by someone else, it
+ * throws so the second click can surface "Another bank already accepted".
+ */
+export async function bankAcceptRequest(bankId, bankName, requestId) {
+  await delay();
+  if (shouldFail()) throw new Error("We could not accept the request.");
+  const req = state.requests.find((r) => r.id === requestId);
+  if (!req) throw new Error("Request not found.");
+  if (
+    req.status !== REQUEST_STATUS.MATCHED_NOTIFIED &&
+    req.status !== REQUEST_STATUS.REQUESTED
+  ) {
+    throw new Error("Another bank already accepted this request.");
+  }
+  const picks = pickBagsFEFO(bankId, req.bloodGroup, req.component, req.units);
+  if (picks.length < req.units) {
+    throw new Error("Not enough units available.");
+  }
+  picks.forEach((b) => (b.status = BAG_STATUS.RESERVED));
+  req.assignedBankId = bankId;
+  req.reservedBagIds = picks.map((b) => b.id);
+  pushStatus(req, REQUEST_STATUS.ACCEPTED_RESERVED, bankName);
+  saveState(state);
+  return { request: req, bagIds: picks.map((b) => b.id) };
+}
+
+export async function bankDispatchRequest(bankId, bankName, requestId) {
+  await delay();
+  if (shouldFail()) throw new Error("We could not mark as dispatched.");
+  const req = state.requests.find((r) => r.id === requestId);
+  if (!req) throw new Error("Request not found.");
+  if (req.assignedBankId !== bankId) {
+    throw new Error("This request is assigned to a different bank.");
+  }
+  // Mark the reserved bags as DISPATCHED to consume stock.
+  state.bags.forEach((b) => {
+    if (req.reservedBagIds?.includes(b.id) && b.status === BAG_STATUS.RESERVED) {
+      b.status = BAG_STATUS.DISPATCHED;
+    }
+  });
+  pushStatus(req, REQUEST_STATUS.DISPATCHED, bankName);
+  saveState(state);
+  return req;
+}
+
+export async function listBankRequests(bankId, tab = "incoming") {
+  await delay();
+  if (shouldFail()) throw new Error("We could not load requests.");
+  const mine = state.requests.filter((r) => r.assignedBankId === bankId);
+  switch (tab) {
+    case "incoming":
+      return mine.filter((r) => r.status === REQUEST_STATUS.MATCHED_NOTIFIED);
+    case "accepted":
+      return mine.filter((r) => r.status === REQUEST_STATUS.ACCEPTED_RESERVED);
+    case "dispatched":
+      return mine.filter((r) => r.status === REQUEST_STATUS.DISPATCHED);
+    case "completed":
+      return mine.filter((r) =>
+        [REQUEST_STATUS.FULFILLED, REQUEST_STATUS.CANCELLED].includes(r.status),
+      );
+    default:
+      return mine;
+  }
+}
+
+// ---------- donor ----------
+
+const DONOR_WAIT_DAYS = 90;
+
+export async function getDonorEligibility(donorId) {
+  await delay(150, 300);
+  if (shouldFail()) throw new Error("We could not load your profile.");
+  const u = state.users.find((x) => x.id === donorId);
+  if (!u) throw new Error("Donor not found.");
+  const last = u.lastDonationOn ? new Date(u.lastDonationOn).getTime() : null;
+  if (!last) {
+    return { eligible: true, eligibleOn: null, daysRemaining: 0 };
+  }
+  const eligibleOn = last + DONOR_WAIT_DAYS * 24 * 60 * 60 * 1000;
+  const daysRemaining = Math.max(
+    0,
+    Math.ceil((eligibleOn - Date.now()) / (24 * 60 * 60 * 1000)),
+  );
+  return {
+    eligible: daysRemaining === 0,
+    eligibleOn: new Date(eligibleOn).toISOString(),
+    daysRemaining,
+    waitDays: DONOR_WAIT_DAYS,
+  };
+}
+
+export async function listDonorHistory(donorId) {
+  await delay(150, 300);
+  if (shouldFail()) throw new Error("We could not load your history.");
+  // No real history in the seed — return the donor's last donation only.
+  const u = state.users.find((x) => x.id === donorId);
+  if (!u) return [];
+  if (!u.lastDonationOn) return [];
+  return [
+    {
+      id: "hist_1",
+      at: u.lastDonationOn,
+      place: "City Central Blood Bank",
+      bloodGroup: u.bloodGroup || "O+",
+    },
+  ];
+}
+
+// ---------- admin ----------
+
+export async function getAdminOverviewV2({ city } = {}) {
+  await delay();
+  if (shouldFail()) throw new Error("We could not load the overview.");
+  const banks = city ? state.banks.filter((b) => b.city === city) : state.banks;
+  const bankIds = new Set(banks.map((b) => b.id));
+  const hospitals = state.users.filter(
+    (u) => u.role === ROLES.HOSPITAL && (!city || u.city === city),
+  );
+  const activeRequests = state.requests.filter((r) => {
+    if ([REQUEST_STATUS.FULFILLED, REQUEST_STATUS.CANCELLED].includes(r.status))
+      return false;
+    if (!city) return true;
+    const h = state.users.find((u) => u.id === r.hospitalId);
+    return h?.city === city;
+  }).length;
+  const expiringSoon = state.bags.filter(
+    (b) =>
+      bankIds.has(b.bankId) &&
+      b.status === BAG_STATUS.AVAILABLE &&
+      isExpiringSoon(b.expiresOn),
+  ).length;
+  // Recent activity: last 10 status transitions across all requests.
+  const activity = [];
+  for (const r of state.requests) {
+    for (const s of r.statusHistory) {
+      activity.push({
+        status: s.status,
+        at: s.at,
+        by: s.by,
+        requestId: r.id,
+        bloodGroup: r.bloodGroup,
+        urgency: r.urgency,
+      });
+    }
+  }
+  activity.sort((a, b) => new Date(b.at) - new Date(a.at));
+  return {
+    banks: banks.length,
+    hospitals: hospitals.length,
+    activeRequests,
+    expiringSoon,
+    recentActivity: activity.slice(0, 10),
+  };
+}
+
+export async function listAdminUsers({ role, city, status } = {}) {
+  await delay();
+  if (shouldFail()) throw new Error("We could not load users.");
+  return state.users
+    .filter((u) => {
+      if (role && u.role !== role) return false;
+      if (city && u.city !== city) return false;
+      if (status === "verified" && !u.verified) return false;
+      if (status === "pending" && u.verified) return false;
+      return true;
+    })
+    .map((u) => {
+      const safe = { ...u };
+      delete safe.password;
+      return safe;
+    });
 }
 
 // ---------- banks ----------

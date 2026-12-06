@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Link, NavLink, useNavigate } from "react-router-dom";
-import { Bell, Menu, X } from "lucide-react";
+import { Menu, X } from "lucide-react";
 import BloodLinkLogo from "@/components/domain/BloodLinkLogo";
+import NotificationsBell from "@/components/domain/NotificationsBell";
 import PageContainer from "@/components/layout/PageContainer";
 import BLButton from "@/components/ui/BLButton";
 import { useAuth } from "@/hooks/useAuth";
@@ -24,16 +25,19 @@ const ROLE_LINKS = {
     { to: "/hospital/requests", label: "My requests" },
   ],
   bank: [
-    { to: "/bank", label: "Overview" },
-    { to: "/bank/stock", label: "Stock" },
+    { to: "/bank", label: "Dashboard" },
+    { to: "/bank/inventory", label: "Inventory" },
+    { to: "/bank/requests", label: "Requests" },
+    { to: "/bank/surplus", label: "Surplus" },
   ],
   donor: [
-    { to: "/donor", label: "Overview" },
-    { to: "/donor/requests", label: "Nearby requests" },
+    { to: "/donor", label: "Home" },
   ],
   admin: [
     { to: "/admin", label: "Overview" },
-    { to: "/admin/verifications", label: "Verifications" },
+    { to: "/admin/map", label: "Map" },
+    { to: "/admin/verification", label: "Verification" },
+    { to: "/admin/users", label: "Users" },
   ],
 };
 
@@ -155,19 +159,7 @@ export default function Navbar({ variant }) {
               </>
             ) : (
               <>
-                <button
-                  type="button"
-                  aria-label="Notifications"
-                  className="relative h-10 w-10 rounded-[10px] inline-flex items-center justify-center text-[var(--bl-text-primary)] hover:bg-[var(--bl-rose-tint)] bl-transition"
-                  data-testid="nav-bell-btn"
-                >
-                  <Bell className="h-5 w-5" strokeWidth={1.5} />
-                  <span
-                    className="absolute top-2 right-2 h-2 w-2 rounded-full"
-                    style={{ backgroundColor: "var(--bl-drop)" }}
-                    aria-hidden="true"
-                  />
-                </button>
+                <NotificationsBell />
                 <div className="relative" ref={menuRef}>
                   <button
                     type="button"

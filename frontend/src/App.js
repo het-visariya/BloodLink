@@ -13,6 +13,16 @@ import NewRequest from "@/pages/hospital/NewRequest";
 import MatchResults from "@/pages/hospital/MatchResults";
 import RequestTracking from "@/pages/hospital/RequestTracking";
 import MyRequests from "@/pages/hospital/MyRequests";
+import BankDashboard from "@/pages/bank/BankDashboard";
+import BankInventory from "@/pages/bank/BankInventory";
+import BankRequests from "@/pages/bank/BankRequests";
+import BankSurplus from "@/pages/bank/BankSurplus";
+import DonorHome from "@/pages/donor/DonorHome";
+import AdminOverview from "@/pages/admin/AdminOverview";
+import AdminMap from "@/pages/admin/AdminMap";
+import AdminVerification from "@/pages/admin/AdminVerification";
+import AdminUsers from "@/pages/admin/AdminUsers";
+import NotificationsPage from "@/pages/NotificationsPage";
 
 import { AuthProvider } from "@/hooks/useAuth";
 import { ToastProvider } from "@/components/ui/BLToast";
@@ -84,7 +94,31 @@ export default function App() {
               path="/bank"
               element={
                 <RouteGuard role={ROLES.BANK}>
-                  <RoleHome role={ROLES.BANK} />
+                  <BankDashboard />
+                </RouteGuard>
+              }
+            />
+            <Route
+              path="/bank/inventory"
+              element={
+                <RouteGuard role={ROLES.BANK}>
+                  <BankInventory />
+                </RouteGuard>
+              }
+            />
+            <Route
+              path="/bank/requests"
+              element={
+                <RouteGuard role={ROLES.BANK}>
+                  <BankRequests />
+                </RouteGuard>
+              }
+            />
+            <Route
+              path="/bank/surplus"
+              element={
+                <RouteGuard role={ROLES.BANK}>
+                  <BankSurplus />
                 </RouteGuard>
               }
             />
@@ -92,7 +126,7 @@ export default function App() {
               path="/bank/*"
               element={
                 <RouteGuard role={ROLES.BANK}>
-                  <RoleHome role={ROLES.BANK} />
+                  <BankDashboard />
                 </RouteGuard>
               }
             />
@@ -102,7 +136,7 @@ export default function App() {
               path="/donor"
               element={
                 <RouteGuard role={ROLES.DONOR}>
-                  <RoleHome role={ROLES.DONOR} />
+                  <DonorHome />
                 </RouteGuard>
               }
             />
@@ -110,7 +144,7 @@ export default function App() {
               path="/donor/*"
               element={
                 <RouteGuard role={ROLES.DONOR}>
-                  <RoleHome role={ROLES.DONOR} />
+                  <DonorHome />
                 </RouteGuard>
               }
             />
@@ -120,7 +154,31 @@ export default function App() {
               path="/admin"
               element={
                 <RouteGuard role={ROLES.ADMIN}>
-                  <RoleHome role={ROLES.ADMIN} />
+                  <AdminOverview />
+                </RouteGuard>
+              }
+            />
+            <Route
+              path="/admin/map"
+              element={
+                <RouteGuard role={ROLES.ADMIN}>
+                  <AdminMap />
+                </RouteGuard>
+              }
+            />
+            <Route
+              path="/admin/verification"
+              element={
+                <RouteGuard role={ROLES.ADMIN}>
+                  <AdminVerification />
+                </RouteGuard>
+              }
+            />
+            <Route
+              path="/admin/users"
+              element={
+                <RouteGuard role={ROLES.ADMIN}>
+                  <AdminUsers />
                 </RouteGuard>
               }
             />
@@ -128,10 +186,13 @@ export default function App() {
               path="/admin/*"
               element={
                 <RouteGuard role={ROLES.ADMIN}>
-                  <RoleHome role={ROLES.ADMIN} />
+                  <AdminOverview />
                 </RouteGuard>
               }
             />
+
+            {/* Notifications (any logged-in user) */}
+            <Route path="/notifications" element={<NotificationsPage />} />
 
             <Route path="/404" element={<NotFound />} />
             <Route path="*" element={<Navigate to="/404" replace />} />

@@ -61,3 +61,18 @@ P2
 - Replace native date input with a styled calendar on donor registration
 - Switch MapView internals to Google Maps (same props)
 
+
+## Implemented (2026-12-06, Part 3)
+- Blood Bank: Dashboard (freshness label, 4 link-cards, incoming requests with accept, stock-by-group tiles, expiring-soon list), Requests (4 tabs with counts, accept-with-FEFO-preview modal and dispatch confirmation), Inventory (filters, 15-row pagination, native status dropdown, add-units modal with auto-calculated expiry per component), Surplus suggestions
+- Donor: single-column home at 520px — eligibility card (90-day rule) with progress bar, availability switch (disabled when ineligible), nearby requests (NO hospital address/phone until accept), confirmation modal, donation history, profile card with masked phone
+- Admin: Overview (summary cards + recent activity, city filter), Map (Leaflet with 2-tab side panel — Expiring soon and Active shortages, list↔pin highlight), Verification queue (approve/reject with reason textarea), Users table (search, role/city/status filters)
+- Notifications: bell dropdown (max 10, unread dot, mark-all, 'View all') + /notifications page with pagination (20/page)
+- Part 2 critical fixes rolled in: Critical auto-accept now sets assignedBankId; demo schedules resume on module load so refresh does not strand "Waiting"; tracking ?fail=1 shows retry + distinguishes load error from not-found
+
+## Backlog (deferred)
+P1
+- Live subscriptions on bank screens so incoming/accepted cards update without refresh
+- Persistent Critical banner under the navbar for bank + donor roles
+- CSV import on inventory (currently placeholder wired into the Add modal)
+- Admin "View bank" modal with stock summary
+- A couple of smaller findings from the Part 2 test report: hide Best-match badge on 0-unit cards, make "Any status/urgency" selectable again, fix "1 units" plural

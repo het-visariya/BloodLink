@@ -44,15 +44,20 @@ export default function RequestTracking() {
   const toast = useToast();
 
   const [status, setStatus] = useState("loading");
+  const [loadError, setLoadError] = useState(null);
   const [request, setRequest] = useState(null);
   const [bank, setBank] = useState(null);
   const [bags, setBags] = useState([]);
   const [cancelOpen, setCancelOpen] = useState(false);
-  const [connectionLost, setConnectionLost] = useState(false);
+  const [connectionLost, setConnectionLost] = useState(
+    typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("fail") === "1",
+  );
   const prevStatusRef = useRef(null);
 
   const load = useCallback(async () => {
     setStatus("loading");
+    setLoadError(null);
     try {
       const req = await getRequest(id);
       setRequest(req);
@@ -66,12 +71,8 @@ export default function RequestTracking() {
         }
       }
       setStatus("ok");
-      // connection lost banner mirrors shouldFail state.
-      setConnectionLost(
-        typeof window !== "undefined" &&
-          new URLSearchParams(window.location.search).get("fail") === "1",
-      );
     } catch (e) {
+      setLoadError(e?.message || "We could not load this request.");
       setStatus("error");
     }
   }, [id]);
@@ -136,11 +137,23 @@ export default function RequestTracking() {
     );
   }
   if (status === "error" || !request) {
+    const notFound =
+      !loadError ||
+      /not found/i.test(loadError) ||
+      /could not find/i.test(loadError);
     return (
       <PageShell>
         <PageContainer>
           <BLCard>
-            <ErrorState message="We could not find this request." />
+            <ErrorState
+              message={
+                notFound
+                  ? "We could not find this request."
+                  : "We could not load this request."
+              }
+              onRetry={notFound ? undefined : load}
+              data-testid="tracking-error"
+            />
             <div className="flex justify-center -mt-4">
               <BLButton onClick={() => navigate("/hospital")} data-testid="tracking-back-dashboard">
                 Back to dashboard
