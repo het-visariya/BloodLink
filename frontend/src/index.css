@@ -2,114 +2,179 @@
 @tailwind components;
 @tailwind utilities;
 
+/* BloodLink design tokens — single source of truth. Never hard-code colors in components. */
+:root {
+  /* Surfaces */
+  --bl-page: #FFF8F6;
+  --bl-surface: #FFFFFF;
+  --bl-rose-tint: #FDECEF;
+  --bl-mint-tint: #E8F4F2;
+  --bl-lavender-tint: #EEF0FB;
+
+  /* Primary (rose) */
+  --bl-primary: #B84A62;
+  --bl-primary-hover: #A63F57;
+  --bl-primary-pressed: #94354C;
+  --bl-on-primary: #FFFFFF;
+
+  /* Teal (secondary / success) */
+  --bl-teal: #3F8A8C;
+
+  /* Text */
+  --bl-text-primary: #3A2E34;
+  --bl-text-secondary: #7A6A72;
+
+  /* Border */
+  --bl-border: #EBDDE0;
+
+  /* Badge palette */
+  --bl-critical-fg: #B3263E;
+  --bl-critical-bg: #FDE4E8;
+  --bl-urgent-fg: #8A5A00;
+  --bl-urgent-bg: #FFF1D6;
+  --bl-standard-fg: #2F4F9E;
+  --bl-standard-bg: #E6ECFB;
+  --bl-healthy-fg: #2F6F70;
+  --bl-healthy-bg: #E8F4F2;
+  --bl-info-bg: #EEF0FB;
+  --bl-neutral-bg: #F3EDEE;
+  --bl-neutral-fg: #5F5058;
+
+  /* Logo accents */
+  --bl-drop: #C95F74;
+
+  /* Freshness */
+  --bl-amber: #E0A030;
+
+  /* Shadow (only this one on cards) */
+  --bl-shadow: 0 1px 2px rgba(58, 46, 52, 0.06);
+
+  /* Radii */
+  --bl-radius-card: 12px;
+  --bl-radius-control: 10px;
+
+  /* Shadcn baseline — mapped to BloodLink palette so stock shadcn components stay on-brand */
+  --background: 20 100% 98%;
+  --foreground: 335 13% 20%;
+  --card: 0 0% 100%;
+  --card-foreground: 335 13% 20%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 335 13% 20%;
+  --primary: 346 44% 51%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 349 76% 96%;
+  --secondary-foreground: 346 44% 51%;
+  --muted: 20 100% 98%;
+  --muted-foreground: 335 7% 45%;
+  --accent: 349 76% 96%;
+  --accent-foreground: 346 44% 51%;
+  --destructive: 348 71% 43%;
+  --destructive-foreground: 0 0% 100%;
+  --border: 349 29% 90%;
+  --input: 349 29% 90%;
+  --ring: 346 44% 51%;
+  --radius: 0.625rem;
+}
+
+* {
+  border-color: var(--bl-border);
+}
+
+html,
+body,
+#root {
+  background-color: var(--bl-page);
+  color: var(--bl-text-primary);
+}
+
 body {
-    margin: 0;
-    font-family:
-        -apple-system, BlinkMacSystemFont, "Segoe UI", "Roboto", "Oxygen",
-        "Ubuntu", "Cantarell", "Fira Sans", "Droid Sans", "Helvetica Neue",
-        sans-serif;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
+  margin: 0;
+  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-weight: 400;
+  font-size: 16px;
+  line-height: 24px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
-code {
-    font-family:
-        source-code-pro, Menlo, Monaco, Consolas, "Courier New", monospace;
+/* Visible keyboard focus ring (never remove) */
+:focus-visible {
+  outline: 2px solid var(--bl-primary);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 
-@layer base {
-    :root {
-        --background: 0 0% 100%;
-        --foreground: 0 0% 3.9%;
-        --card: 0 0% 100%;
-        --card-foreground: 0 0% 3.9%;
-        --popover: 0 0% 100%;
-        --popover-foreground: 0 0% 3.9%;
-        --primary: 0 0% 9%;
-        --primary-foreground: 0 0% 98%;
-        --secondary: 0 0% 96.1%;
-        --secondary-foreground: 0 0% 9%;
-        --muted: 0 0% 96.1%;
-        --muted-foreground: 0 0% 45.1%;
-        --accent: 0 0% 96.1%;
-        --accent-foreground: 0 0% 9%;
-        --destructive: 0 84.2% 60.2%;
-        --destructive-foreground: 0 0% 98%;
-        --border: 0 0% 89.8%;
-        --input: 0 0% 89.8%;
-        --ring: 0 0% 3.9%;
-        --chart-1: 12 76% 61%;
-        --chart-2: 173 58% 39%;
-        --chart-3: 197 37% 24%;
-        --chart-4: 43 74% 66%;
-        --chart-5: 27 87% 67%;
-        --radius: 0.5rem;
-    }
-    .dark {
-        --background: 0 0% 3.9%;
-        --foreground: 0 0% 98%;
-        --card: 0 0% 3.9%;
-        --card-foreground: 0 0% 98%;
-        --popover: 0 0% 3.9%;
-        --popover-foreground: 0 0% 98%;
-        --primary: 0 0% 98%;
-        --primary-foreground: 0 0% 9%;
-        --secondary: 0 0% 14.9%;
-        --secondary-foreground: 0 0% 98%;
-        --muted: 0 0% 14.9%;
-        --muted-foreground: 0 0% 63.9%;
-        --accent: 0 0% 14.9%;
-        --accent-foreground: 0 0% 98%;
-        --destructive: 0 62.8% 30.6%;
-        --destructive-foreground: 0 0% 98%;
-        --border: 0 0% 14.9%;
-        --input: 0 0% 14.9%;
-        --ring: 0 0% 83.1%;
-        --chart-1: 220 70% 50%;
-        --chart-2: 160 60% 45%;
-        --chart-3: 30 80% 55%;
-        --chart-4: 280 65% 60%;
-        --chart-5: 340 75% 55%;
-    }
+/* Leaflet tile fallback color so the map container doesn't flash dark */
+.leaflet-container {
+  background: var(--bl-mint-tint);
+  border-radius: 12px;
 }
 
-@layer base {
-    * {
-        @apply border-border;
-    }
-    body {
-        @apply bg-background text-foreground;
-    }
+/* Skeleton shimmer (1.5s) */
+@keyframes bl-shimmer {
+  0% {
+    background-position: -400px 0;
+  }
+  100% {
+    background-position: 400px 0;
+  }
 }
 
-@layer base {
-    [data-debug-wrapper="true"] {
-        display: contents !important;
-    }
+.bl-skeleton {
+  background: linear-gradient(
+    90deg,
+    #F3EDEE 0%,
+    #F9F3F4 50%,
+    #F3EDEE 100%
+  );
+  background-size: 800px 100%;
+  animation: bl-shimmer 1.5s linear infinite;
+  border-radius: 8px;
+}
 
-    [data-debug-wrapper="true"] > * {
-        margin-left: inherit;
-        margin-right: inherit;
-        margin-top: inherit;
-        margin-bottom: inherit;
-        padding-left: inherit;
-        padding-right: inherit;
-        padding-top: inherit;
-        padding-bottom: inherit;
-        column-gap: inherit;
-        row-gap: inherit;
-        gap: inherit;
-        border-left-width: inherit;
-        border-right-width: inherit;
-        border-top-width: inherit;
-        border-bottom-width: inherit;
-        border-left-style: inherit;
-        border-right-style: inherit;
-        border-top-style: inherit;
-        border-bottom-style: inherit;
-        border-left-color: inherit;
-        border-right-color: inherit;
-        border-top-color: inherit;
-        border-bottom-color: inherit;
-    }
+/* Modal backdrop fade / content fade (200ms) — used by BLModal */
+@keyframes bl-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.bl-fade-in {
+  animation: bl-fade-in 200ms ease-out;
+}
+
+/* Toast fade (200ms) */
+@keyframes bl-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.bl-toast-in {
+  animation: bl-toast-in 200ms ease-out;
+}
+
+/* Transition only specific properties, 150ms (per design rules) */
+.bl-transition {
+  transition:
+    background-color 150ms ease,
+    color 150ms ease,
+    border-color 150ms ease,
+    opacity 150ms ease,
+    transform 150ms ease;
+}
+
+/* Ensure images scale down inside the container on small screens */
+img {
+  max-width: 100%;
+  height: auto;
 }
