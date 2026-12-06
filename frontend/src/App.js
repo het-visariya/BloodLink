@@ -3,6 +3,7 @@ import "@/App.css";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import "leaflet/dist/leaflet.css";
 
+import ErrorBoundary from "@/components/ErrorBoundary";
 import Landing from "@/pages/Landing";
 import Login from "@/pages/Login";
 import Register from "@/pages/Register";
@@ -31,6 +32,7 @@ import { ROLES } from "@/lib/constants";
 
 export default function App() {
   return (
+    <ErrorBoundary>
     <BrowserRouter>
       <ToastProvider>
         <AuthProvider>
@@ -200,5 +202,6 @@ export default function App() {
         </AuthProvider>
       </ToastProvider>
     </BrowserRouter>
+    </ErrorBoundary>
   );
 }

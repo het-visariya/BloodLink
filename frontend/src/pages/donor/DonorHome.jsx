@@ -80,17 +80,20 @@ export default function DonorHome() {
 
   async function doAccept(req) {
     try {
-      await acceptDonation(req.id);
+      const result = await acceptDonation(req.id);
+      const hospital = result?.hospital || {};
       setAccepted((m) => ({
         ...m,
         [req.id]: {
-          hospitalName: "Lotus Care Hospital",
-          address: "34 Marine Drive, Mumbai",
-          phone: "+91 90000 12345",
+          hospitalName: hospital.name || "Hospital",
+          address: hospital.address || "",
+          phone: hospital.phone || "",
         },
       }));
       setConfirmFor(null);
       toast.success("Thank you. The hospital has been notified.");
+      // Refresh data to update eligibility and history
+      load();
     } catch (e) {
       toast.error(e.message);
     }

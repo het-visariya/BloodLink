@@ -105,6 +105,10 @@ export const ROLE_HOME_PATH = {
 export const DEMO_ACCOUNTS = {
   hospital: { email: "hospital@demo.bloodlink", password: "demo1234" },
   bank: { email: "bank@demo.bloodlink", password: "demo1234" },
+  bank2: { email: "bank2@demo.bloodlink", password: "demo1234" },
+  bank3: { email: "bank3@demo.bloodlink", password: "demo1234" },
   donor: { email: "donor@demo.bloodlink", password: "demo1234" },
+  donor2: { email: "donor2@demo.bloodlink", password: "demo1234" },
+  donor3: { email: "donor3@demo.bloodlink", password: "demo1234" },
   admin: { email: "admin@demo.bloodlink", password: "demo1234" },
 };

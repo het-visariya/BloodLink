@@ -1,0 +1,51 @@
+{
+  "iteration": 3,
+  "timestamp": "2026-12-06T20:10:00Z",
+  "test_type": "backend_integration + smoke + build",
+  "results": {
+    "pytest": {
+      "total": 36,
+      "passed": 36,
+      "failed": 0,
+      "duration_seconds": 11.76,
+      "command": "python -m pytest tests/test_api.py -q"
+    },
+    "smoke_test_local": {
+      "total": 14,
+      "passed": 14,
+      "failed": 0,
+      "target": "http://localhost:8001"
+    },
+    "smoke_test_preview": {
+      "total": 14,
+      "passed": 14,
+      "failed": 0,
+      "target": "https://25d78ff3-7acd-47f4-82dc-eba695a965bc.preview.emergentagent.com"
+    },
+    "frontend_build": {
+      "status": "pass",
+      "bundle_js_gzip": "171.18 kB",
+      "bundle_css_gzip": "17.49 kB",
+      "duration_seconds": 12.26,
+      "warnings": 0
+    },
+    "missing_secret_test": {
+      "status": "pass",
+      "message": "FATAL: missing required environment variable(s): JWT_SECRET"
+    },
+    "health_endpoint": {
+      "status": "pass",
+      "response": {"status": "ok", "db": true, "version": "1.0.0", "environment": "development", "seed": true}
+    }
+  },
+  "test_categories_36_tests": {
+    "auth_6": ["test_login_all_roles", "test_wrong_password", "test_unverified_login_blocked", "test_register_admin_blocked", "test_password_policy", "test_expired_token_rejected"],
+    "roles_5": ["test_hospital_cannot_read_bank_inventory", "test_bank_cannot_raise_request", "test_bank_cannot_read_other_bank", "test_donor_cannot_read_request_by_id", "test_donor_never_sees_hospital_address_before_accept"],
+    "reservation_5": ["test_accept_reserves_bags", "test_cancel_after_accept_releases_bags", "test_dispatch_twice_refused", "test_cancel_after_dispatch_refused", "test_locked_status_never_exposed"],
+    "emergency_7": ["test_critical_alerts_only_banks_with_enough_stock", "test_critical_incoming_visible_for_alerted_bank", "test_zero_stock_critical_path", "test_escalate_endpoint_idempotent", "test_donor_accept_flow", "test_donor_ineligible_recent_donation", "test_fulfil_flow"],
+    "onboarding_3": ["test_bank_registration_approval_creates_bank_and_login", "test_hospital_rejection_blocks_login", "test_registration_requires_location_in_maharashtra"],
+    "validation_4": ["test_add_bags_all_or_nothing", "test_add_bags_limit_100", "test_note_pii_blocked", "test_units_bounds"],
+    "seed_1": ["test_planted_scenarios_hold"],
+    "ops_5": ["test_health_ok", "test_cors_blocks_unknown_origin", "test_cron_requires_secret", "test_request_id_header_present", "test_security_headers_present"]
+  }
+}

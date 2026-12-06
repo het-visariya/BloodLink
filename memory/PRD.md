@@ -1,86 +1,115 @@
-# BloodLink — Product Requirements
+# BloodLink — Product Requirements Document
 
-## Problem
-Build the BloodLink frontend: a calm, trustworthy web app that connects hospitals,
-blood banks and verified donors across Maharashtra, India. Hospitals raise blood
-requests, the system ranks nearby banks, banks accept and reserve units, and
-everyone sees live status. Four roles: Hospital, Blood bank, Donor, Admin.
+## Problem Statement
+BloodLink is a production-bound web app connecting hospitals, blood banks, and verified donors across Maharashtra, India. Hospitals raise blood requests, the system ranks nearby banks by distance/stock/expiry, banks accept and reserve units (FEFO), and everyone sees live status updates. Four roles: Hospital, Blood Bank, Donor, Admin.
 
-## Scope of first delivery (frontend only)
-- Shared design system: tokens, components (Button, Input, Select, ChipGroup,
-  Stepper, Badge, Card, Modal, Toast, Skeleton, Empty / Error states)
-- Domain components: BloodLinkLogo, FreshnessLabel, StatusTimeline, CountdownTimer,
-  MapView (Leaflet + OSM), BloodGroupChips
-- Layout: Navbar (public + role variants), Footer (lavender), PageContainer
-- Pages: Landing (/), Login (/login), Register (/register), NotFound (/404),
-  placeholder role homes (/hospital, /bank, /donor, /admin)
-- Session + route guards: unauthenticated -> /login?from=…; wrong role -> own home
-- Mock service layer: /services/api with localStorage persistence, ?fail=1 kill
-  switch, event-emitter subscribeToRequest (swap for websocket later),
-  resetDemoData() wired to footer link
-- Seed data: 15 banks (5 cities x 3), 150+ bags, 6 requests in every status,
-  one demo account per role, planted conditions (Mumbai nearest bank has 0 O-;
-  one Mumbai bank has 4 units expiring in 2–4 days)
+## Architecture
+- **Frontend**: React 19 (CRA/craco), Tailwind CSS, Shadcn/UI, Leaflet maps
+- **Backend**: FastAPI + Motor (async MongoDB), single `server.py`
+- **Database**: MongoDB (local), deterministic seed from `data/banks_maharashtra.json`
+- **Auth**: JWT (HS256, 24h TTL), bcrypt passwords, role-based access
+- **Real-time**: WebSocket hub with role/user targeting
 
-## Design tokens
-All colors, radii, spacing & shadow live in /src/index.css as CSS variables and
-are consumed via `var(--bl-*)`. No hex colors in components.
-
-## User personas
-- Hospital staff (often stressed, needs obvious primary actions)
+## User Personas
+- Hospital staff (stressed, needs obvious primary actions)
 - Blood bank staff (keeps stock current, accepts requests)
-- Verified donor (phone stays hidden until they accept)
-- Admin (verifies hospitals / banks, oversees network)
+- Verified donor (phone hidden until they accept a request)
+- Admin (verifies hospitals/banks, oversees network)
 
-## Implemented (2026-12-06)
-- Design tokens + Inter font + favicon
-- Landing (hero, trust strip, how it works, built for everyone, city strip,
-  footer with Reset demo data)
-- Login with role chips, demo-account button, show/hide password,
-  spec-matching error copy ("Email or password is incorrect.") also under ?fail=1
-- Register with role-specific fields (hospital/bank go to a pending-verification
-  state; donors are auto-signed in)
-- Route guards for /hospital, /bank, /donor, /admin
-- 404 page
-- Mock API persisted to localStorage; ?fail=1 kill switch wired to all calls
+## Core Requirements
 
-## Backlog (deferred from the first delivery)
-P0 / next phase
-- Hospital: raise request flow (group / component / units / urgency / required-by),
-  ranked banks list, live status page using StatusTimeline + CountdownTimer
-- Blood bank: stock table, incoming requests, accept/decline/dispatch,
-  surplus suggestions
-- Donor: eligibility, nearby requests, accept donation
-- Admin: overview tiles, pending verifications, map of banks
+### Emergency Path (Prompt A)
+- Critical requests auto-alert top 3 banks with sufficient stock
+- Zero-stock Critical requests stay REQUESTED; background sweep escalates to donors after accept window expires
+- Accept-window sweep runs every 10s via background asyncio task
+- Donor escalation: filters by verified, opted-in, 90-day wait, compatible group, 10km radius
+- Donor accept returns hospital contact info; duplicates blocked
+- Bank accept uses atomic `_LOCKED_` status with FEFO reservation
+- Full request lifecycle: REQUESTED → MATCHED_NOTIFIED → ACCEPTED_RESERVED → DISPATCHED → FULFILLED
+- Privacy: hospitals never see donor phone/full name; donors don't see hospital identity before acceptance
 
-P1
-- Live updates via the subscribeToRequest hook (swap to real WebSocket later)
-- Donor privacy details (phone reveal on acceptance)
+### Data Foundation (Prompt B)
+- 15 deterministic Maharashtra banks from `banks_maharashtra.json`
+- Planted seed scenarios: nearest bank 0 O-, second bank expiring A+ units, far bank 12+ O- RC
+- Demo accounts for all roles with realistic data
+- Registration requires Maharashtra coordinates for hospital/bank
+- Verification lifecycle: hospital/bank pending at registration, donor auto-approved
+- Admin approve creates bank document and enables login; reject blocks login
 
-P2
-- Replace native date input with a styled calendar on donor registration
-- Switch MapView internals to Google Maps (same props)
+### Production Hardening (Prompt C)
+- Typed `settings.py` with startup validation and clear fatal messages
+- Health endpoint: `/api/health` returns db status, version, environment
+- Rate limiting: 10 login/min per IP+email, 5 registrations/hour per IP, with Retry-After
+- Password policy: 8+ chars, letter + digit
+- Bag validation: all-or-nothing, 100-unit limit, future date check, component shelf-life defaults
+- Note PII checking on create/update (Aadhaar, phone, email, patient name patterns)
+- Request-ID middleware with X-Request-ID response header
+- Security headers: X-Content-Type-Options, Referrer-Policy
+- Stale lock recovery (60s timeout)
+- Global exception handler (no stack traces to client)
+- Frontend: ErrorBoundary, manifest.json, optional deps in optionalDependencies
+- Backend test suite: 36 pytest tests covering auth, roles, reservation, emergency, onboarding, validation, seed, ops
+- Smoke test script: 14 checks against live API
 
+## Implemented (as of 2026-12-06)
 
-## Implemented (2026-12-06, Part 3)
-- Blood Bank: Dashboard (freshness label, 4 link-cards, incoming requests with accept, stock-by-group tiles, expiring-soon list), Requests (4 tabs with counts, accept-with-FEFO-preview modal and dispatch confirmation), Inventory (filters, 15-row pagination, native status dropdown, add-units modal with auto-calculated expiry per component), Surplus suggestions
-- Donor: single-column home at 520px — eligibility card (90-day rule) with progress bar, availability switch (disabled when ineligible), nearby requests (NO hospital address/phone until accept), confirmation modal, donation history, profile card with masked phone
-- Admin: Overview (summary cards + recent activity, city filter), Map (Leaflet with 2-tab side panel — Expiring soon and Active shortages, list↔pin highlight), Verification queue (approve/reject with reason textarea), Users table (search, role/city/status filters)
-- Notifications: bell dropdown (max 10, unread dot, mark-all, 'View all') + /notifications page with pagination (20/page)
-- Part 2 critical fixes rolled in: Critical auto-accept now sets assignedBankId; demo schedules resume on module load so refresh does not strand "Waiting"; tracking ?fail=1 shows retry + distinguishes load error from not-found
+### Frontend
+- Design system with CSS variables, Inter font, favicon
+- Landing page (hero, trust strip, how-it-works, city strip, footer)
+- Login with role chips, demo accounts, show/hide password
+- Register with role-specific fields, map location picker
+- Route guards for all role pages
+- Hospital: request creation, match results, request tracking, status timeline
+- Bank: dashboard, requests, bags/inventory, surplus suggestions
+- Donor: home with nearby requests, accept flow, eligibility display
+- Admin: overview, pending verifications, map, user management
+- API client with abort timeout, GET retry, 401 session handling, WebSocket reconnect
+- ErrorBoundary wrapping App router
+- manifest.json linked from index.html
+- Production build: 171.18 kB JS + 17.49 kB CSS (gzipped), 0 warnings
 
-## Backlog (deferred)
-P1
-- Live subscriptions on bank screens so incoming/accepted cards update without refresh
-- Persistent Critical banner under the navbar for bank + donor roles
-- CSV import on inventory (currently placeholder wired into the Add modal)
-- Admin "View bank" modal with stock summary
-- A couple of smaller findings from the Part 2 test report: hide Best-match badge on 0-unit cards, make "Any status/urgency" selectable again, fix "1 units" plural
+### Backend
+- FastAPI with Motor, all CRUD endpoints for requests/bags/banks
+- JWT auth with 24h TTL, bcrypt, role-based middleware
+- Deterministic seed from 15 Maharashtra banks with planted scenarios
+- Critical request auto-matching with bank stock filtering
+- Background sweep: accept-window expiry + stale lock recovery
+- Donor escalation with geographic filtering and eligibility checks
+- Atomic bank accept with _LOCKED_ status and FEFO bag reservation
+- Full request lifecycle with status history
+- WebSocket hub for real-time updates
+- Cron endpoints with bearer secret auth
+- Registration with Maharashtra bounds validation, verification lifecycle
+- Admin approval/rejection with bank document creation
+- Input validation: PII notes, bag all-or-nothing, password policy
+- Rate limiting: sliding window per IP+email
+- Settings validation with clear startup errors
+- Request-ID + security headers middleware
+- Global exception handler
+- Health endpoint with DB ping
 
-## Implemented (2026-12-06, Part 4 — real backend)
-- /app/BACKEND_CONTRACT.md documents every endpoint, enum, index, status-transition rule and privacy rule
-- /app/backend/server.py replaces the demo stub with a complete FastAPI + Motor backend: email+password auth with JWT, bcrypt hashing, role guards on every endpoint, WebSocket at /ws?token=, Mongo seed on first boot, 2dsphere + FEFO indexes
-- Reservation is atomic via an optimistic status-lock + bulk update rollback path, so concurrent accepts return "Another bank already accepted this request." exactly as the frontend expects
-- Critical create auto-alerts the top 3 banks, pushes `bank.incoming_request`, and simulates nothing further — real banks do the work from here
-- .emergent/crons.yml schedules bag-expiry, accept-window and donor-eligibility sweeps every 15 min (daily for eligibility); each endpoint validates `WEBHOOK_CRON_SECRET` and returns 2xx immediately
-- The mock service is gone; frontend/src/services/api/index.js is now a thin HTTP + WebSocket client with the same function names, so every page keeps working unchanged
+### Testing & Ops
+- 36 pytest integration tests (all passing, ~12s)
+- 14-check smoke test script (passing locally + preview)
+- CI=true yarn build succeeds with 0 warnings
+- DEPLOY.md with configuration, deployment, reset instructions
+
+## Backlog
+
+### P0 (Next)
+- Full Prompt A frontend wiring verification (CriticalBanner, live WebSocket subscriptions on bank/donor pages)
+- Prompt B frontend: map pin in registration, demo account grouped login UI, surplus suggestion display
+- Login rate limit test (currently skipped in full suite due to shared state)
+
+### P1
+- Restricted CORS in production (replace `*` with app domain)
+- Optional Sentry DSN integration
+- WebSocket verified-user checks, ping/timeout, connection cap
+- Frontend console.log cleanup
+- yarn.lock frozen install verification
+
+### P2
+- Concurrent bank accept race condition test (currently single-threaded in TestClient)
+- Notification preferences for donors
+- Request analytics dashboard for admin
+- Mobile-responsive polish for all pages

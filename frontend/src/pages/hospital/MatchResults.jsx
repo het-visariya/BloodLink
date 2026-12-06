@@ -14,7 +14,7 @@ import ErrorState from "@/components/ui/ErrorState";
 import FreshnessLabel from "@/components/domain/FreshnessLabel";
 import CountdownTimer from "@/components/domain/CountdownTimer";
 import MapView from "@/components/domain/MapView";
-import { getRequest, getMatches, sendRequestToBank, getBankSummary } from "@/services/api";
+import { getRequest, getMatches, sendRequestToBank, getBankSummary, escalateRequest } from "@/services/api";
 import { useToast } from "@/components/ui/BLToast";
 import {
   CRITICAL_ACCEPT_WINDOW_SECONDS,
@@ -69,8 +69,7 @@ export default function MatchResults() {
 
   useEffect(() => {
     load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
+  }, [load]);
 
   const sortedMatches = useMemo(() => {
     // Keep exact matches above alternatives, then apply the selected sort inside each group.
@@ -279,7 +278,23 @@ export default function MatchResults() {
                 Widen search to 25 km
               </BLButton>
               <BLButton
-                onClick={() => toast.info("Donor outreach started.")}
+                onClick={async () => {
+                  try {
+                    const result = await escalateRequest(id);
+                    const count = result?.notified ?? 0;
+                    if (count > 0) {
+                      toast.success(`${count} eligible donor${count !== 1 ? 's' : ''} notified.`);
+                    } else {
+                      toast.info("No eligible donors within 10 km right now. We will keep your request open.");
+                    }
+                  } catch (err) {
+                    if (err.status === 409) {
+                      toast.info(err.message);
+                    } else {
+                      toast.error(err.message || "Could not notify donors.");
+                    }
+                  }
+                }}
                 data-testid="matches-notify-donors"
               >
                 Notify donors

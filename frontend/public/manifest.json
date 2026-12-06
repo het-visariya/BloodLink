@@ -1,0 +1,15 @@
+{
+  "name": "BloodLink",
+  "short_name": "BloodLink",
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#B84A62",
+  "background_color": "#FFF8F6",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

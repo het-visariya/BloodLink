@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, Phone, Users } from "lucide-react";
+import { ArrowLeft, Check, Phone, Users } from "lucide-react";
 import Navbar from "@/components/layout/Navbar";
 import Footer from "@/components/layout/Footer";
 import PageContainer from "@/components/layout/PageContainer";
@@ -17,6 +17,7 @@ import {
   cancelRequest,
   subscribeToRequest,
   getBankSummary,
+  fulfilRequest,
 } from "@/services/api";
 import { useToast } from "@/components/ui/BLToast";
 import {
@@ -81,13 +82,21 @@ export default function RequestTracking() {
     load();
   }, [load]);
 
-  // Live updates
+  // Live updates — deps are only the IDs; we capture bank/toast via refs to
+  // avoid re-subscribing on every render.
+  const bankRef = useRef(bank);
+  bankRef.current = bank;
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+
+  const requestId = request?.id;
   useEffect(() => {
-    if (!request) return undefined;
-    const unsub = subscribeToRequest(request.id, async (updated) => {
+    if (!requestId) return undefined;
+    const unsub = subscribeToRequest(requestId, async (updated) => {
       setRequest({ ...updated });
       // Fetch bank if newly assigned.
-      if (updated.assignedBankId && (!bank || bank.id !== updated.assignedBankId)) {
+      const curBank = bankRef.current;
+      if (updated.assignedBankId && (!curBank || curBank.id !== updated.assignedBankId)) {
         try {
           const b = await getBankSummary(updated.assignedBankId);
           setBank(b.bank);
@@ -98,31 +107,28 @@ export default function RequestTracking() {
       const prev = prevStatusRef.current;
       prevStatusRef.current = updated.status;
       if (prev && prev !== updated.status) {
-        toast.info(
+        toastRef.current.info(
           `Status: ${STATUS_LABELS[updated.status] || updated.status}`,
         );
       }
     });
     return () => unsub && unsub();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [request?.id, bank?.id]);
+  }, [requestId]);
 
   // Compute reserved bag rows from the bags list and the request's reservedBagIds.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const reservedBagIds = request?.reservedBagIds;
+  const bankIdForBags = bank?.id;
   useEffect(() => {
-    if (!request?.reservedBagIds?.length || !bank) {
+    if (!reservedBagIds?.length || !bankIdForBags) {
       setBags([]);
       return;
     }
-    // Pull bag details lazily via listBags — but to stay simple here we only
-    // display the IDs and look up expiry inline from the bank summary isn't
-    // enough. Use a direct api call:
     import("@/services/api").then((mod) =>
-      mod.listBags(bank.id).then((all) => {
-        setBags(all.filter((b) => request.reservedBagIds.includes(b.id)));
+      mod.listBags(bankIdForBags).then((all) => {
+        setBags(all.filter((b) => reservedBagIds.includes(b.id)));
       }).catch(() => setBags([])),
     );
-  }, [request?.reservedBagIds, bank?.id]);
+  }, [reservedBagIds, bankIdForBags]);
 
   if (status === "loading") {
     return (
@@ -256,14 +262,40 @@ export default function RequestTracking() {
                       Donor outreach in progress
                     </h2>
                     <p className="mt-1 text-sm text-[var(--bl-text-primary)]">
-                      8 eligible donors notified within 10 km.
+                      {request.donorsNotifiedCount || 0} eligible donor{(request.donorsNotifiedCount || 0) !== 1 ? 's' : ''} notified within 10 km.
                     </p>
+                    {request.donorResponses && request.donorResponses.length > 0 ? (
+                      <p className="mt-1 text-sm font-medium" style={{ color: "var(--bl-teal)" }}>
+                        {request.donorResponses.length} donor{request.donorResponses.length !== 1 ? 's' : ''} accepted
+                      </p>
+                    ) : null}
                     <p className="mt-1 text-[13px] text-[var(--bl-text-secondary)]">
                       Donor contact details are shared only after a donor accepts.
                     </p>
                   </div>
                 </div>
               </BLCard>
+            ) : null}
+
+            {/* Confirm received button (Dispatched status) */}
+            {request.status === REQUEST_STATUS.DISPATCHED ? (
+              <div>
+                <BLButton
+                  leftIcon={Check}
+                  onClick={async () => {
+                    try {
+                      await fulfilRequest(request.id);
+                      toast.success("Blood received. Request fulfilled.");
+                      load();
+                    } catch (err) {
+                      toast.error(err.message || "Could not confirm receipt.");
+                    }
+                  }}
+                  data-testid="tracking-confirm-received"
+                >
+                  Confirm received
+                </BLButton>
+              </div>
             ) : null}
 
             {/* Cancel button */}
@@ -390,7 +422,7 @@ export default function RequestTracking() {
         }
       >
         <p className="text-sm text-[var(--bl-text-primary)]">
-          Reserved units will return to the bank's stock.
+          Reserved units will return to the bank&apos;s stock.
         </p>
       </BLModal>
     </PageShell>

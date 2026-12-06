@@ -3,12 +3,17 @@
 Single-file Phase 1 implementation per /app/BACKEND_CONTRACT.md.
 """
 
+import json
+import math
 import os
 import asyncio
 import hmac
 import logging
 import random
+import re
+import time
 import uuid
+from collections import deque
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,7 +21,6 @@ from typing import Any, Dict, List, Optional
 
 import bcrypt
 import jwt
-from dotenv import load_dotenv
 from fastapi import (
     APIRouter,
     Body,
@@ -28,26 +32,24 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field
 from pymongo import ASCENDING, DESCENDING, IndexModel
 from starlette.middleware.cors import CORSMiddleware
 
-# ---------- bootstrap ----------
+# ---------- bootstrap (from settings) ----------
 
-ROOT = Path(__file__).parent
-load_dotenv(ROOT / ".env")
+from settings import (
+    MONGO_URL, DB_NAME, JWT_SECRET, WEBHOOK_CRON_SECRET,
+    SEED_DEMO_DATA, PARSED_CORS_ORIGINS, CRITICAL_ACCEPT_WINDOW_SECONDS,
+    ENVIRONMENT, SENTRY_DSN, VERSION,
+)
 
-JWT_SECRET = os.environ.get("JWT_SECRET") or (_ for _ in ()).throw(RuntimeError("JWT_SECRET is required"))
+CRON_SECRET = WEBHOOK_CRON_SECRET  # alias used by cron guard
 JWT_ALG = "HS256"
-JWT_TTL_HOURS = 24 * 7
-CRON_SECRET = os.environ.get("WEBHOOK_CRON_SECRET") or (_ for _ in ()).throw(RuntimeError("WEBHOOK_CRON_SECRET is required"))
-# SEED_DEMO_DATA=true turns on the seeded demo accounts + records. Always
-# turn it OFF in production once you have real admins.
-SEED_DEMO_DATA = os.environ.get("SEED_DEMO_DATA", "false").lower() in ("1", "true", "yes")
-
-CRITICAL_ACCEPT_WINDOW_SECONDS = 600
+JWT_TTL_HOURS = 24
 DONOR_WAIT_DAYS = 90
 DONOR_ESCALATION_RADIUS_KM = 10
 MATCH_DEFAULT_RADIUS_KM = 10
@@ -79,10 +81,10 @@ RED_CELL_COMPAT = {
 logger = logging.getLogger("bloodlink")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-mongo = AsyncIOMotorClient(os.environ["MONGO_URL"])
-db = mongo[os.environ["DB_NAME"]]
+mongo = AsyncIOMotorClient(MONGO_URL)
+db = mongo[DB_NAME]
 
-app = FastAPI()
+app = FastAPI(title="BloodLink", docs_url="/api/docs", openapi_url="/api/openapi.json")
 api = APIRouter(prefix="/api")
 bearer = HTTPBearer(auto_error=False)
 
@@ -106,9 +108,14 @@ INDEXES: Dict[str, List[IndexModel]] = {
         IndexModel([("hospitalId", ASCENDING), ("status", ASCENDING),
                     ("createdAt", DESCENDING)], name="req_hospital"),
         IndexModel([("assignedBankId", ASCENDING), ("status", ASCENDING)], name="req_bank"),
+        IndexModel([("status", ASCENDING), ("acceptDeadline", ASCENDING)], name="req_sweep"),
+        IndexModel([("alertedBankIds", ASCENDING)], name="req_alerted"),
     ],
     "notifications": [
-        IndexModel([("userId", ASCENDING), ("at", DESCENDING)], name="notif_user"),
+        IndexModel([("userId", ASCENDING), ("read", ASCENDING), ("at", DESCENDING)], name="notif_user_read"),
+    ],
+    "donor_responses": [
+        IndexModel([("donorId", ASCENDING), ("at", DESCENDING)], name="donor_resp_user"),
     ],
 }
 
@@ -142,9 +149,11 @@ def check_password(pw: str, h: str) -> bool:
         return False
 
 def issue_token(user_id: str, role: str) -> str:
+    now = now_dt()
     payload = {
         "sub": user_id, "role": role,
-        "exp": now_dt() + timedelta(hours=JWT_TTL_HOURS),
+        "iat": now,
+        "exp": now + timedelta(hours=JWT_TTL_HOURS),
     }
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
 
@@ -167,6 +176,136 @@ def is_expiring_soon(expires_on: str) -> bool:
     except Exception:
         return False
 
+# ---------- location helpers ----------
+
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Return the great-circle distance in km between two points (decimal degrees)."""
+    R = 6371.0
+    dlat = math.radians(lat2 - lat1)
+    dlng = math.radians(lng2 - lng1)
+    a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlng / 2) ** 2
+    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+def within_km(point_a: Optional[dict], point_b: Optional[dict], km: float) -> bool:
+    """Check if two GeoJSON Points are within *km* of each other.
+
+    Points are ``{type: "Point", coordinates: [lng, lat]}``.
+    Returns False if either point is missing or malformed.
+    """
+    if not point_a or not point_b:
+        return False
+    try:
+        c_a = point_a["coordinates"]
+        c_b = point_b["coordinates"]
+        return haversine_km(c_a[1], c_a[0], c_b[1], c_b[0]) <= km
+    except (KeyError, IndexError, TypeError):
+        return False
+
+def point_distance_km(point_a: Optional[dict], point_b: Optional[dict]) -> Optional[float]:
+    """Return haversine distance in km between two GeoJSON Points, or None."""
+    if not point_a or not point_b:
+        return None
+    try:
+        c_a = point_a["coordinates"]
+        c_b = point_b["coordinates"]
+        return haversine_km(c_a[1], c_a[0], c_b[1], c_b[0])
+    except (KeyError, IndexError, TypeError):
+        return None
+
+def masked_name(full_name: str) -> str:
+    """Return 'First L.' from a full name."""
+    parts = (full_name or "").strip().split()
+    if len(parts) >= 2:
+        return f"{parts[0]} {parts[-1][0]}."
+    return parts[0] if parts else "Donor"
+
+# Maharashtra bounds for registration validation
+MH_LAT_MIN, MH_LAT_MAX = 15.6, 22.1
+MH_LNG_MIN, MH_LNG_MAX = 72.6, 80.9
+
+# Component shelf-life defaults (days)
+SHELF_LIFE_DAYS = {"PLATELETS": 5, "RED_CELLS": 35, "PLASMA": 365, "WHOLE_BLOOD": 35}
+
+# ---------- rate limiter ----------
+
+class SlidingWindowLimiter:
+    """In-memory sliding window rate limiter.
+
+    Keys are arbitrary strings; each key tracks a deque of timestamps.
+    Periodically prunes keys that have been quiet longer than *window*.
+    """
+
+    def __init__(self):
+        self._store: Dict[str, deque] = {}
+        self._last_cleanup = time.monotonic()
+        self._cleanup_interval = 300  # seconds
+
+    def _maybe_cleanup(self, window: float):
+        now = time.monotonic()
+        if now - self._last_cleanup < self._cleanup_interval:
+            return
+        self._last_cleanup = now
+        cutoff = now - window
+        dead = [k for k, dq in self._store.items() if not dq or dq[-1] < cutoff]
+        for k in dead:
+            del self._store[k]
+
+    def hit(self, key: str, limit: int, window: float) -> bool:
+        """Record a hit. Return True if OVER the limit (should block)."""
+        now = time.monotonic()
+        self._maybe_cleanup(window)
+        dq = self._store.setdefault(key, deque())
+        # Drop old entries
+        while dq and dq[0] <= now - window:
+            dq.popleft()
+        if len(dq) >= limit:
+            return True  # blocked
+        dq.append(now)
+        return False
+
+    def reset(self, key: str):
+        self._store.pop(key, None)
+
+_limiter = SlidingWindowLimiter()
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        return xff.split(",")[0].strip()
+    return (request.client.host if request.client else "unknown")
+
+# PII patterns for note validation
+_PII_12_DIGIT = re.compile(r"\d[\d\s\-]{10,}\d")  # 12+ digits with optional space/hyphen
+_PII_PHONE = re.compile(r"\d{10}")
+_PII_EMAIL = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
+_PII_PHRASES = re.compile(r"patient\s+name|aadhaar", re.IGNORECASE)
+
+def _note_has_pii(text: str) -> bool:
+    """Return True if text contains PII patterns."""
+    if not text:
+        return False
+    # Check for 12-digit number (Aadhaar-style)
+    digits_only = re.sub(r"[\s\-]", "", text)
+    if re.search(r"\d{12}", digits_only):
+        return True
+    if _PII_PHONE.search(digits_only):
+        return True
+    if _PII_EMAIL.search(text):
+        return True
+    if _PII_PHRASES.search(text):
+        return True
+    return False
+
+def _validate_password(pw: str) -> bool:
+    """At least 8 chars, at least one letter and one number."""
+    if len(pw) < 8:
+        return False
+    if not re.search(r"[a-zA-Z]", pw):
+        return False
+    if not re.search(r"[0-9]", pw):
+        return False
+    return True
+
 async def current_user(
     creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
 ) -> dict:
@@ -179,6 +318,15 @@ async def current_user(
     user = await db.users.find_one({"id": payload["sub"]})
     if not user:
         raise HTTPException(401, "Please sign in.")
+    # Token role must match stored role
+    if payload.get("role") != user["role"]:
+        raise HTTPException(401, "Please sign in.")
+    # Enforce verified for hospital/bank even with an existing token
+    if user["role"] in ("hospital", "bank") and not user.get("verified", False):
+        vs = user.get("verificationStatus", "approved")
+        if vs == "rejected":
+            raise HTTPException(403, "Your account was not approved. Contact support.")
+        raise HTTPException(403, "Your account is waiting for verification.")
     return strip_user(user)
 
 def require_role(*roles: str):
@@ -250,6 +398,9 @@ class RegisterIn(BaseModel):
     phone: Optional[str] = None
     bloodGroup: Optional[str] = None
     lastDonationOn: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    bankType: Optional[str] = None
 
 class CreateRequestIn(BaseModel):
     bloodGroup: str
@@ -275,7 +426,21 @@ class AddBagsIn(BaseModel):
 # ---------- auth ----------
 
 @api.post("/auth/register")
-async def register(payload: RegisterIn):
+async def register(payload: RegisterIn, request: Request):
+    if payload.role == "admin":
+        raise HTTPException(400, "Admin accounts cannot be created here.")
+    if payload.role not in ("hospital", "bank", "donor"):
+        raise HTTPException(400, "Unknown role.")
+
+    # Rate limit: 5 registrations per hour per IP
+    ip = _client_ip(request)
+    if _limiter.hit(f"register:{ip}", 5, 3600):
+        raise HTTPException(429, "Too many attempts. Try again shortly.",
+                            headers={"Retry-After": "60"})
+
+    # Password policy
+    if not _validate_password(payload.password):
+        raise HTTPException(400, "Use at least 8 characters with a letter and a number.")
     if payload.role == "admin":
         raise HTTPException(400, "Admin accounts cannot be created here.")
     if payload.role not in ("hospital", "bank", "donor"):
@@ -283,7 +448,18 @@ async def register(payload: RegisterIn):
     exists = await db.users.find_one({"email": payload.email.lower()})
     if exists:
         raise HTTPException(409, "An account with this email already exists.")
+
+    # Location validation for hospital and bank
+    if payload.role in ("hospital", "bank"):
+        if payload.latitude is not None and payload.longitude is not None:
+            if not (MH_LAT_MIN <= payload.latitude <= MH_LAT_MAX and
+                    MH_LNG_MIN <= payload.longitude <= MH_LNG_MAX):
+                raise HTTPException(400, "Choose a location inside Maharashtra.")
+        else:
+            raise HTTPException(400, "Choose your location on the map.")
+
     verified = payload.role == "donor"
+    verification_status = "approved" if verified else "pending"
     user = {
         "id": new_id("user"),
         "email": payload.email.lower(),
@@ -300,29 +476,54 @@ async def register(payload: RegisterIn):
         "availableForAlerts": payload.role == "donor",
         "bankId": None,
         "verified": verified,
+        "verificationStatus": verification_status,
         "authProvider": "password",
         "createdAt": now_iso(),
     }
-    if payload.role == "donor" and payload.city and payload.city in CITY_CENTERS:
+    # Store location
+    if payload.latitude is not None and payload.longitude is not None:
+        user["hospitalLoc"] = {"type": "Point", "coordinates": [payload.longitude, payload.latitude]}
+        user["registeredLat"] = payload.latitude
+        user["registeredLng"] = payload.longitude
+    elif payload.role == "donor" and payload.city and payload.city in CITY_CENTERS:
         lat, lng = CITY_CENTERS[payload.city]
         user["hospitalLoc"] = {"type": "Point", "coordinates": [lng, lat]}
+    # Store bankType for bank registrations
+    if payload.role == "bank" and payload.bankType:
+        user["bankType"] = payload.bankType
+
     await db.users.insert_one(user)
     if not verified:
         await db.pending_verifications.insert_one({
             "id": new_id("pend"), "userId": user["id"], "role": payload.role,
             "name": payload.name, "city": payload.city, "submittedAt": now_iso(),
+            "status": "pending",
         })
     safe = strip_user(user)
     token = issue_token(user["id"], user["role"]) if verified else None
     return {"user": safe, "token": token}
 
 @api.post("/auth/login")
-async def login(payload: LoginIn):
+async def login(payload: LoginIn, request: Request):
+    # Rate limit: 10 login attempts per minute per (IP + email)
+    ip = _client_ip(request)
+    limit_key = f"login:{ip}:{payload.email.lower()}"
+    if _limiter.hit(limit_key, 10, 60):
+        raise HTTPException(429, "Too many attempts. Try again shortly.",
+                            headers={"Retry-After": "10"})
     user = await db.users.find_one({
         "email": payload.email.lower(), "role": payload.role,
     })
     if not user or not check_password(payload.password, user["passwordHash"]):
         raise HTTPException(401, "Email or password is incorrect.")
+    # Enforce verification for hospital and bank roles
+    vs = user.get("verificationStatus", "approved")  # old docs default approved
+    if user["role"] in ("hospital", "bank") and not user.get("verified", False):
+        if vs == "rejected":
+            raise HTTPException(403, "Your account was not approved. Contact support.")
+        raise HTTPException(403, "Your account is waiting for verification.")
+    # Success: reset the rate-limit key
+    _limiter.reset(limit_key)
     return {"user": strip_user(user), "token": issue_token(user["id"], user["role"])}
 
 @api.post("/auth/logout")
@@ -339,9 +540,33 @@ async def cities():
 
 # ---------- requests (hospital-driven) ----------
 
-def req_doc_safe(r: dict) -> dict:
+def req_doc_safe(r: dict, caller_role: str = "admin") -> dict:
+    """Return a request dict safe for the wire.
+
+    Adds defaults for fields that may not exist on old documents.
+    For hospital callers, donorResponses entries omit donorId (keep maskedName + at).
+    """
     r = {**r}
     r.pop("_id", None)
+    # defaults for fields added in later steps
+    r.setdefault("partialStock", False)
+    r.setdefault("donorsNotifiedCount", 0)
+    r.setdefault("escalatedAt", None)
+    r.setdefault("donorResponses", [])
+    r.setdefault("fulfilledAt", None)
+    r.setdefault("lockedAt", None)
+    r.setdefault("escalatedToDonors", False)
+    r.setdefault("alertedBankIds", [])
+    # Never expose _LOCKED_ to clients: show the previous real status
+    if r.get("status") == "_LOCKED_":
+        hist = r.get("statusHistory", [])
+        r["status"] = hist[-1]["status"] if hist else "REQUESTED"
+    # Privacy: hospitals must not see donor ids
+    if caller_role == "hospital":
+        r["donorResponses"] = [
+            {"maskedName": dr.get("maskedName", "Donor"), "at": dr.get("at")}
+            for dr in r.get("donorResponses", [])
+        ]
     return r
 
 def push_status(r: dict, status: str, by: str):
@@ -362,6 +587,14 @@ async def create_request(payload: CreateRequestIn, user: dict = Depends(require_
     if payload.bloodGroup not in BLOOD_GROUPS: raise HTTPException(400, "Choose a valid blood group.")
     if payload.component not in COMPONENTS: raise HTTPException(400, "Choose a valid component.")
     if payload.urgency not in URGENCIES: raise HTTPException(400, "Choose a valid urgency.")
+    # Validate note for PII
+    note_text = (payload.note or "").strip()
+    if _note_has_pii(note_text):
+        raise HTTPException(400, "Do not enter patient names or ID numbers.")
+    # Require hospital location
+    hosp_user = await db.users.find_one({"id": user["id"]})
+    if not hosp_user or not hosp_user.get("hospitalLoc"):
+        raise HTTPException(400, "Your hospital location is missing. Contact an admin.")
     window_min = CRITICAL_ACCEPT_WINDOW_SECONDS // 60 if payload.urgency == "Critical" else 60
     req = {
         "id": new_id("req"),
@@ -380,6 +613,8 @@ async def create_request(payload: CreateRequestIn, user: dict = Depends(require_
         "alertedBankIds": [],
         "reservedBagIds": [],
         "escalatedToDonors": False,
+        "donorsNotifiedCount": 0,
+        "donorResponses": [],
         "statusHistory": [{"status": "REQUESTED", "at": now_iso(), "by": user["name"]}],
     }
     await db.requests.insert_one(req)
@@ -388,7 +623,9 @@ async def create_request(payload: CreateRequestIn, user: dict = Depends(require_
     if payload.urgency == "Critical":
         matches = await compute_matches(req, radius_km=MATCH_DEFAULT_RADIUS_KM,
                                         sort_by="best", include_alts=False)
-        top3 = [m for m in matches if not m.get("isCompatibleAlternative") and m["unitsAvailable"] > 0][:3]
+        # Only alert banks that have at least the requested number of units
+        top3 = [m for m in matches if not m.get("isCompatibleAlternative")
+                and m["unitsAvailable"] >= req["units"]][:3]
         if top3:
             req["alertedBankIds"] = [m["bank"]["id"] for m in top3]
             push_status(req, "MATCHED_NOTIFIED", "System")
@@ -402,6 +639,11 @@ async def create_request(payload: CreateRequestIn, user: dict = Depends(require_
                     await hub.to_user(bank_user["id"], "bank.incoming_request",
                                       {"request": req_doc_safe(req)})
             await emit_request_update(req_doc_safe(req))
+        else:
+            # Zero stock: request stays REQUESTED but accept window is set.
+            # The background sweep will escalate to donors when the window ends.
+            logger.info("Critical request %s: no banks with enough stock, will escalate to donors after accept window", req["id"])
+            await db.requests.replace_one({"id": req["id"]}, req)
     return req_doc_safe(req)
 
 
@@ -422,6 +664,8 @@ async def compute_matches(req: dict, radius_km: float, sort_by: str, include_alt
         pipeline = [{"$match": {"city": city}}]
     banks = await db.banks.aggregate(pipeline).to_list(50)
 
+    is_critical = req.get("urgency") == "Critical"
+
     async def build(bank: dict, group: str, is_alt: bool, idx: int) -> dict:
         bags = await db.bags.find({
             "bankId": bank["id"], "bloodGroup": group,
@@ -432,11 +676,26 @@ async def compute_matches(req: dict, radius_km: float, sort_by: str, include_alt
         eta = 6 + round(dist_km * 2.2)
         n = len(bags)
         enough = n >= req["units"]
-        reason = ("Compatible alternative with units available" if is_alt
-                  else "No matching units in stock" if n == 0
-                  else f"Only {n} of {req['units']} units" if not enough
-                  else "Has units expiring soon" if expiring > 0
-                  else "Enough stock, close by")
+
+        # Build reason text
+        if is_alt:
+            reason = "Compatible alternative with units available"
+        elif n == 0:
+            reason = "No matching units in stock"
+        elif not enough:
+            reason = f"Only {n} of {req['units']} units"
+        elif expiring > 0:
+            reason = f"Has {expiring} unit{'s' if expiring != 1 else ''} expiring within 5 days"
+        else:
+            reason = "Enough stock, close by"
+
+        # Compute score for Urgent/Standard ranking
+        # score = distance_factor + stock_ratio + expiry_bonus
+        distance_factor = (1.0 / (dist_km + 1)) * 2
+        stock_ratio = min(n / max(req["units"], 1), 2)
+        expiry_bonus = 0.5 if expiring > 0 else 0.0
+        score = distance_factor + stock_ratio + expiry_bonus
+
         return {
             "bank": {k: bank[k] for k in ("id", "name", "type", "city", "address",
                                            "lat", "lng", "contactPhone", "lastStockUpdateAt")
@@ -447,29 +706,37 @@ async def compute_matches(req: dict, radius_km: float, sort_by: str, include_alt
             "expiringUnits": expiring,
             "rank": 0,
             "reason": reason,
+            "score": round(score, 4),
             "isCompatibleAlternative": is_alt,
             "alternativeGroup": group if is_alt else None,
         }
 
     exact = [await build(b, req["bloodGroup"], False, i) for i, b in enumerate(banks)]
 
-    def sort_best(xs):
-        return sorted(xs, key=lambda m: (
-            -(1 if m["unitsAvailable"] >= req["units"] else 0),
-            -m["unitsAvailable"], m["distanceKm"],
-        ))
-    def sort_fast(xs): return sorted(xs, key=lambda m: m["etaMinutes"])
+    if is_critical:
+        # Critical: rank by ETA ascending, only banks with enough stock
+        def sort_critical(xs):
+            return sorted(xs, key=lambda m: m["etaMinutes"])
+    
+        exact = sort_critical(exact)
+    else:
+        # Urgent / Standard: score descending
+        def sort_scored(xs):
+            return sorted(xs, key=lambda m: -m["score"])
 
-    exact = sort_fast(exact) if sort_by == "fastest" else sort_best(exact)
+        def sort_fast(xs):
+            return sorted(xs, key=lambda m: m["etaMinutes"])
+
+        exact = sort_fast(exact) if sort_by == "fastest" else sort_scored(exact)
 
     alts: List[dict] = []
-    if include_alts and sum(m["unitsAvailable"] for m in exact) == 0:
+    if include_alts and not is_critical and sum(m["unitsAvailable"] for m in exact) == 0:
         for alt_group in RED_CELL_COMPAT.get(req["bloodGroup"], []):
             for i, b in enumerate(banks):
                 m = await build(b, alt_group, True, i)
                 if m["unitsAvailable"] > 0:
                     alts.append(m)
-        alts = sort_fast(alts) if sort_by == "fastest" else sort_best(alts)
+        alts = sorted(alts, key=lambda m: -m["score"]) if sort_by != "fastest" else sorted(alts, key=lambda m: m["etaMinutes"])
 
     for i, m in enumerate(exact): m["rank"] = i + 1
     for i, m in enumerate(alts): m["rank"] = len(exact) + i + 1
@@ -518,7 +785,7 @@ async def get_request(rid: str, user: dict = Depends(current_user)):
     if role == "donor":
         # Donors see requests only via their nearby/history views, not by id.
         raise HTTPException(403, "Not allowed.")
-    return req_doc_safe(req)
+    return req_doc_safe(req, caller_role=role)
 
 @api.get("/requests")
 async def list_requests(
@@ -587,11 +854,21 @@ async def bank_accept(rid: str, user: dict = Depends(require_role("bank"))):
     bank_id = user.get("bankId")
     if not bank_id: raise HTTPException(400, "Your bank is not configured.")
 
+    # For Critical requests, also allow accept from alerted banks
+    check_req = await db.requests.find_one({"id": rid})
+    if check_req:
+        assigned = check_req.get("assignedBankId")
+        alerted = check_req.get("alertedBankIds", [])
+        if assigned and assigned != bank_id and bank_id not in alerted:
+            raise HTTPException(403, "This request was not sent to your bank.")
+        if not assigned and alerted and bank_id not in alerted:
+            raise HTTPException(403, "This request was not sent to your bank.")
+
     # Atomic-ish via optimistic locking (demo preview may lack replica set).
     # 1) Lock the request by status.
     req = await db.requests.find_one_and_update(
         {"id": rid, "status": {"$in": ["REQUESTED", "MATCHED_NOTIFIED"]}},
-        {"$set": {"status": "_LOCKED_"}},
+        {"$set": {"status": "_LOCKED_", "lockedAt": now_iso()}},
         return_document=True,
     )
     if not req:
@@ -657,6 +934,117 @@ async def bank_dispatch(rid: str, user: dict = Depends(require_role("bank"))):
     await hub.to_role("admin", "bank.stock_changed", {"bankId": user.get("bankId")})
     return req_doc_safe(req)
 
+@api.post("/requests/{rid}/fulfil")
+async def fulfil_request(rid: str, user: dict = Depends(require_role("hospital"))):
+    req = await db.requests.find_one({"id": rid, "hospitalId": user["id"]})
+    if not req: raise HTTPException(404, "Request not found.")
+    if req["status"] != "DISPATCHED":
+        raise HTTPException(409, "This request cannot be marked received yet.")
+    push_status(req, "FULFILLED", user["name"])
+    req["fulfilledAt"] = now_iso()
+    await db.requests.replace_one({"id": rid}, req)
+    await emit_request_update(req_doc_safe(req))
+    # Notify the assigned bank
+    if req.get("assignedBankId"):
+        bank_user = await db.users.find_one({"role": "bank", "bankId": req["assignedBankId"]})
+        if bank_user:
+            await _notify(bank_user["id"], "Hospital confirmed receipt.")
+    await db.events.insert_one({
+        "id": new_id("ev"), "at": now_iso(), "actor": user["name"],
+        "action": "request.fulfilled", "subjectType": "request",
+        "subjectId": rid, "payload": {},
+    })
+    return req_doc_safe(req, caller_role="hospital")
+
+
+async def _escalate_request_to_donors(req: dict) -> int:
+    """Escalate a request to eligible donors (idempotent). Returns the count notified."""
+    # Idempotent check: only flip the flag once
+    result = await db.requests.update_one(
+        {"id": req["id"], "escalatedToDonors": False},
+        {"$set": {"escalatedToDonors": True, "escalatedAt": now_iso()}},
+    )
+    if result.modified_count == 0:
+        # Already escalated; return stored count
+        fresh = await db.requests.find_one({"id": req["id"]}, {"donorsNotifiedCount": 1})
+        return (fresh or {}).get("donorsNotifiedCount", 0)
+
+    hosp = await db.users.find_one({"id": req["hospitalId"]})
+    notified_count = 0
+    if hosp and hosp.get("hospitalLoc"):
+        h_loc = hosp["hospitalLoc"]
+        req_group = req.get("bloodGroup")
+        req_comp = req.get("component")
+        # Blood group compatibility depends on component
+        if req_comp in ("RED_CELLS", "WHOLE_BLOOD"):
+            compatible_groups = [req_group] + RED_CELL_COMPAT.get(req_group, [])
+        else:
+            compatible_groups = [req_group]
+
+        donors = await db.users.find({
+            "role": "donor",
+            "availableForAlerts": True,
+            "verified": True,
+            "bloodGroup": {"$in": compatible_groups},
+        }).to_list(500)
+
+        # Filter by distance and waiting period in Python
+        eligible = []
+        for d in donors:
+            d_loc = d.get("hospitalLoc")
+            if not d_loc:
+                continue
+            dist = point_distance_km(h_loc, d_loc)
+            if dist is None or dist > DONOR_ESCALATION_RADIUS_KM:
+                continue
+            if d.get("lastDonationOn"):
+                try:
+                    last = datetime.fromisoformat(d["lastDonationOn"].replace("Z", "+00:00"))
+                    if last + timedelta(days=DONOR_WAIT_DAYS) > now_dt():
+                        continue
+                except Exception:
+                    pass
+            eligible.append((d, dist))
+
+        eligible.sort(key=lambda x: x[1])
+        eligible = eligible[:50]
+
+        comp_label = req_comp.replace("_", " ").lower()
+        unit_word = "unit" if req["units"] == 1 else "units"
+        for d, _ in eligible:
+            await _notify(d["id"],
+                          f"Critical need: {req_group} {comp_label}, {req['units']} {unit_word} near you",
+                          kind="critical", data={"requestId": req["id"]})
+        notified_count = len(eligible)
+
+    # Update the request with count
+    await db.requests.update_one({"id": req["id"]}, {"$set": {
+        "donorsNotifiedCount": notified_count,
+    }})
+    req["escalatedToDonors"] = True
+    req["donorsNotifiedCount"] = notified_count
+    req["escalatedAt"] = now_iso()
+
+    await hub.to_user(req["hospitalId"], "request.escalated_to_donors",
+                      {"request": req_doc_safe(req)})
+    await hub.to_role("admin", "request.escalated_to_donors",
+                      {"request": req_doc_safe(req)})
+    return notified_count
+
+
+@api.post("/requests/{rid}/escalate-to-donors")
+async def escalate_to_donors_endpoint(rid: str, user: dict = Depends(require_role("hospital"))):
+    """Hospital manually triggers donor escalation for a request."""
+    req = await db.requests.find_one({"id": rid, "hospitalId": user["id"]})
+    if not req: raise HTTPException(404, "Request not found.")
+    if req["status"] not in ("REQUESTED", "MATCHED_NOTIFIED"):
+        raise HTTPException(409, "This request can no longer be edited.")
+    if req.get("escalatedToDonors"):
+        raise HTTPException(409, "Donors have already been notified.")
+    count = await _escalate_request_to_donors(req)
+    fresh = await db.requests.find_one({"id": rid})
+    return {"notified": count, "request": req_doc_safe(fresh, caller_role="hospital")}
+
 @api.post("/requests/{rid}/decline")
 async def bank_decline(rid: str, user: dict = Depends(require_role("bank"))):
     req = await db.requests.find_one({"id": rid})
@@ -692,23 +1080,55 @@ async def list_bags(bid: str, user: dict = Depends(require_role("bank"))):
 @api.post("/banks/{bid}/bags")
 async def add_bags(bid: str, payload: AddBagsIn, user: dict = Depends(require_role("bank"))):
     if user.get("bankId") != bid: raise HTTPException(403, "Not allowed.")
-    now = now_iso()
+    entries = payload.entries
+    # Limit check
+    if len(entries) > 100:
+        raise HTTPException(400, "Add up to 100 units at a time.")
+
+    # Validate ALL entries first (all or nothing)
+    now_str = now_iso()
+    today = now_dt().date()
     docs = []
-    for e in payload.entries:
-        if e.get("bloodGroup") not in BLOOD_GROUPS or e.get("component") not in COMPONENTS:
-            continue
+    for e in entries:
+        bg = e.get("bloodGroup")
+        comp = e.get("component")
+        if bg not in BLOOD_GROUPS or comp not in COMPONENTS:
+            raise HTTPException(400, "Choose a valid blood group and component.")
+        collected_str = e.get("collectedOn") or now_str
+        try:
+            collected_dt = datetime.fromisoformat(collected_str.replace("Z", "+00:00"))
+        except Exception:
+            collected_dt = now_dt()
+        if collected_dt.date() > today:
+            raise HTTPException(400, "Collection date cannot be in the future.")
+        # Default expiry from shelf life when missing
+        if e.get("expiresOn"):
+            expires_str = e["expiresOn"]
+        else:
+            shelf = SHELF_LIFE_DAYS.get(comp, 35)
+            expires_str = (collected_dt + timedelta(days=shelf)).isoformat()
+        try:
+            expires_dt = datetime.fromisoformat(expires_str.replace("Z", "+00:00"))
+        except Exception:
+            expires_dt = collected_dt + timedelta(days=35)
+        if expires_dt <= collected_dt:
+            raise HTTPException(400, "Expiry date must be after the collection date.")
+        if expires_dt < now_dt():
+            raise HTTPException(400, "That unit has already expired.")
         docs.append({
             "id": new_id("bag"), "bankId": bid,
-            "bloodGroup": e["bloodGroup"], "component": e["component"],
+            "bloodGroup": bg, "component": comp,
             "status": "AVAILABLE",
-            "collectedOn": e.get("collectedOn") or now,
-            "expiresOn": e.get("expiresOn") or (now_dt() + timedelta(days=35)).isoformat(),
+            "collectedOn": collected_dt.isoformat(),
+            "expiresOn": expires_dt.isoformat(),
             "reservedForRequestId": None,
         })
+
     if docs:
         await db.bags.insert_many(docs)
-        await db.banks.update_one({"id": bid}, {"$set": {"lastStockUpdateAt": now}})
+        await db.banks.update_one({"id": bid}, {"$set": {"lastStockUpdateAt": now_str}})
         await hub.to_role("admin", "bank.stock_changed", {"bankId": bid})
+        await hub.to_role("hospital", "stock.updated", {"bankId": bid})
     return [{k: v for k, v in d.items() if k != "_id"} for d in docs]
 
 @api.patch("/bags/{bag_id}/status")
@@ -735,7 +1155,7 @@ async def bank_stats(bid: str, user: dict = Depends(require_role("bank"))):
     reserved = sum(1 for b in all_bags if b["status"] == "RESERVED")
     expiring_bags = [b for b in all_bags if b["status"] == "AVAILABLE" and is_expiring_soon(b["expiresOn"])]
     expiring_bags.sort(key=lambda b: b["expiresOn"])
-    incoming = await db.requests.count_documents({"assignedBankId": bid, "status": "MATCHED_NOTIFIED"})
+    incoming = await db.requests.count_documents(bank_incoming_filter(bid))
     return {
         "available": available, "reserved": reserved,
         "expiringSoon": len(expiring_bags), "incoming": incoming,
@@ -743,17 +1163,32 @@ async def bank_stats(bid: str, user: dict = Depends(require_role("bank"))):
                          for b in expiring_bags[:5]],
     }
 
+def bank_incoming_filter(bank_id: str) -> dict:
+    """Filter for requests visible in a bank's incoming tab."""
+    return {
+        "status": "MATCHED_NOTIFIED",
+        "$or": [
+            {"assignedBankId": bank_id},
+            {"alertedBankIds": bank_id},
+        ],
+    }
+
 @api.get("/banks/{bid}/requests")
 async def bank_requests(bid: str, tab: str = "incoming",
                         user: dict = Depends(require_role("bank"))):
     if user.get("bankId") != bid: raise HTTPException(403, "Not allowed.")
-    filt = {
-        "incoming": {"status": "MATCHED_NOTIFIED"},
-        "accepted": {"status": "ACCEPTED_RESERVED"},
-        "dispatched": {"status": "DISPATCHED"},
-        "completed": {"status": {"$in": ["FULFILLED", "CANCELLED"]}},
-    }.get(tab, {})
-    return await db.requests.find({"assignedBankId": bid, **filt}, {"_id": 0}).sort("createdAt", -1).to_list(500)
+    if tab == "incoming":
+        filt = bank_incoming_filter(bid)
+    elif tab == "accepted":
+        filt = {"assignedBankId": bid, "status": "ACCEPTED_RESERVED"}
+    elif tab == "dispatched":
+        filt = {"assignedBankId": bid, "status": "DISPATCHED"}
+    elif tab == "completed":
+        filt = {"assignedBankId": bid, "status": {"$in": ["FULFILLED", "CANCELLED"]}}
+    else:
+        filt = {"assignedBankId": bid}
+    reqs = await db.requests.find(filt, {"_id": 0}).sort("createdAt", -1).to_list(500)
+    return [req_doc_safe(r, caller_role="bank") for r in reqs]
 
 @api.get("/banks/{bid}/surplus")
 async def bank_surplus(bid: str, user: dict = Depends(require_role("bank"))):
@@ -808,25 +1243,81 @@ async def donor_eligibility(did: str, user: dict = Depends(require_role("donor",
 @api.get("/donors/{did}/nearby")
 async def donor_nearby(did: str, user: dict = Depends(require_role("donor"))):
     if user["id"] != did: raise HTTPException(403, "Not allowed.")
-    reqs = await db.requests.find(
-        {"urgency": {"$in": ["Critical", "Urgent"]},
-         "status": {"$in": ["REQUESTED", "MATCHED_NOTIFIED"]}},
-        {"_id": 0},
-    ).sort("createdAt", -1).to_list(10)
-    # Scrub hospital identifiers
+
+    # Only return escalated requests
+    # Must be escalatedToDonors=True, in an actionable status
+    base_filter = {
+        "escalatedToDonors": True,
+        "status": {"$in": ["REQUESTED", "MATCHED_NOTIFIED"]},
+    }
+    reqs = await db.requests.find(base_filter, {"_id": 0}).sort("createdAt", -1).to_list(50)
+
+    # Filter for this donor's eligibility
+    donor_group = user.get("bloodGroup")
+    donor_opted_in = user.get("availableForAlerts", False)
+    donor_verified = user.get("verified", False)
+
+    # Check waiting period
+    donor_eligible = True
+    if user.get("lastDonationOn"):
+        last = datetime.fromisoformat(user["lastDonationOn"].replace("Z", "+00:00"))
+        eligible_on = last + timedelta(days=DONOR_WAIT_DAYS)
+        if eligible_on > now_dt():
+            donor_eligible = False
+
+    if not donor_opted_in or not donor_verified or not donor_eligible:
+        return []
+
+    # Filter requests by blood group compatibility and distance
+    result = []
+    d_loc = user.get("hospitalLoc")
+    if not d_loc:
+        return []  # donor has no location
     for r in reqs:
-        hosp = await db.users.find_one({"id": r["hospitalId"]}, {"city": 1})
-        r["hospitalArea"] = hosp.get("city") if hosp else None
-        r["hospitalId"] = None
-    return reqs
+        # Check blood group compatibility (component-aware)
+        req_group = r.get("bloodGroup")
+        req_comp = r.get("component", "RED_CELLS")
+        if req_comp in ("RED_CELLS", "WHOLE_BLOOD"):
+            compat = [req_group] + RED_CELL_COMPAT.get(req_group, [])
+        else:
+            compat = [req_group]
+        if donor_group not in compat:
+            continue
+
+        # Check distance from hospital (within DONOR_ESCALATION_RADIUS_KM) using Python haversine
+        hosp = await db.users.find_one({"id": r["hospitalId"]}, {"city": 1, "hospitalLoc": 1})
+        h_loc = hosp.get("hospitalLoc") if hosp else None
+        dist = point_distance_km(d_loc, h_loc)
+        if dist is None or dist > DONOR_ESCALATION_RADIUS_KM:
+            continue
+
+        # Check if this donor already responded
+        already = any(dr.get("donorId") == did for dr in r.get("donorResponses", []))
+
+        # Return limited fields only - never address, hospital name or phone
+        result.append({
+            "id": r["id"],
+            "bloodGroup": r.get("bloodGroup"),
+            "component": r.get("component"),
+            "units": r.get("units"),
+            "urgency": r.get("urgency"),
+            "createdAt": r.get("createdAt"),
+            "acceptDeadline": r.get("acceptDeadline"),
+            "hospitalArea": hosp.get("city") if hosp else None,
+            "distanceKm": round(dist * 2) / 2,  # round to nearest 0.5
+            "alreadyResponded": already,
+        })
+        if len(result) >= 10:
+            break
+
+    return result
 
 @api.get("/donors/{did}/history")
 async def donor_history(did: str, user: dict = Depends(require_role("donor", "admin"))):
     if user["role"] == "donor" and user["id"] != did: raise HTTPException(403, "Not allowed.")
-    u = await db.users.find_one({"id": did}, {"_id": 0})
-    if not u or not u.get("lastDonationOn"): return []
-    return [{"id": "hist_1", "at": u["lastDonationOn"], "place": "City Central Blood Bank",
-             "bloodGroup": u.get("bloodGroup", "O+")}]
+    # Return real donation history from the donor_responses collection
+    records = await db.donor_responses.find({"donorId": did}, {"_id": 0}).sort("at", -1).to_list(100)
+    return records
 
 @api.post("/donors/{did}/accept/{rid}")
 async def donor_accept(did: str, rid: str, user: dict = Depends(require_role("donor"))):
@@ -841,31 +1332,84 @@ async def donor_accept(did: str, rid: str, user: dict = Depends(require_role("do
     if req.get("status") in ("FULFILLED", "CANCELLED", "DISPATCHED"):
         raise HTTPException(409, "This request can no longer be edited.")
     if not user.get("availableForAlerts"):
-        raise HTTPException(403, "You are not opted in for donor alerts.")
+        raise HTTPException(403, "Turn on emergency alerts to respond.")
+
+    # Check waiting period
+    if user.get("lastDonationOn"):
+        try:
+            last = datetime.fromisoformat(user["lastDonationOn"].replace("Z", "+00:00"))
+            eligible_on = last + timedelta(days=DONOR_WAIT_DAYS)
+            if eligible_on > now_dt():
+                d_str = eligible_on.strftime("%-d %b %Y")
+                raise HTTPException(403, f"You can donate again on {d_str}.")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
     donor_group = user.get("bloodGroup")
     req_group = req.get("bloodGroup")
+    req_comp = req.get("component", "RED_CELLS")
     if donor_group and req_group and donor_group != req_group:
-        if donor_group not in RED_CELL_COMPAT.get(req_group, []):
+        if req_comp in ("RED_CELLS", "WHOLE_BLOOD"):
+            compat = RED_CELL_COMPAT.get(req_group, [])
+        else:
+            compat = []
+        if donor_group not in compat:
             raise HTTPException(403, "Your blood group is not compatible with this request.")
-    # Distance check: donor must be within DONOR_ESCALATION_RADIUS_KM of the hospital.
+
+    # Distance check using Python haversine (not MongoDB operators)
     hosp = await db.users.find_one({"id": req["hospitalId"]})
     if not hosp: raise HTTPException(404, "Request not found.")
     h_loc = hosp.get("hospitalLoc")
-    if h_loc and user.get("hospitalLoc"):
-        near = await db.users.count_documents({
-            "id": user["id"],
-            "hospitalLoc": {
-                "$nearSphere": {
-                    "$geometry": h_loc,
-                    "$maxDistance": DONOR_ESCALATION_RADIUS_KM * 1000,
-                },
-            },
-        })
-        if not near:
-            raise HTTPException(403, "You are outside this request's donor radius.")
-    await _notify(req["hospitalId"], "A donor has accepted your request.")
-    return {"hospital": {"name": hosp["name"], "address": hosp.get("address", ""),
-                         "phone": hosp.get("contactPhone", "")}}
+    d_loc = user.get("hospitalLoc")
+    if not d_loc:
+        raise HTTPException(403, "Add your city to receive nearby requests.")
+    dist = point_distance_km(d_loc, h_loc)
+    if dist is None or dist > DONOR_ESCALATION_RADIUS_KM:
+        raise HTTPException(403, "This request is outside your area.")
+
+    # Block duplicate: atomic conditional push
+    mname = masked_name(user.get("name", ""))
+    donor_response = {"donorId": did, "maskedName": mname, "at": now_iso()}
+    dup_check = await db.requests.update_one(
+        {"id": rid, "donorResponses.donorId": {"$ne": did}},
+        {"$push": {"donorResponses": donor_response}},
+    )
+    if dup_check.modified_count == 0:
+        raise HTTPException(409, "You have already responded to this request.")
+
+    # Record donation response
+    await db.donor_responses.insert_one({
+        "id": new_id("don"),
+        "donorId": did,
+        "requestId": rid,
+        "at": now_iso(),
+        "place": hosp.get("name", "Unknown Hospital"),
+        "bloodGroup": user.get("bloodGroup", ""),
+        "component": req.get("component", ""),
+    })
+
+    # Update donor's lastDonationOn
+    await db.users.update_one({"id": did}, {"$set": {"lastDonationOn": now_iso()}})
+
+    # Notify the hospital with masked name only
+    await _notify(req["hospitalId"],
+                  f"A donor ({mname}) is on the way.",
+                  kind="info",
+                  data={"requestId": rid})
+
+    # Emit request update
+    fresh = await db.requests.find_one({"id": rid})
+    if fresh:
+        await emit_request_update(req_doc_safe(fresh))
+
+    # Only reveal the hospital address and phone to this specific donor
+    return {
+        "hospital": {"name": hosp["name"], "address": hosp.get("address", ""),
+                      "phone": hosp.get("contactPhone", "")},
+        "request": req_doc_safe(fresh or req, caller_role="donor"),
+    }
 
 # ---------- admin ----------
 
@@ -917,14 +1461,68 @@ async def admin_verifications(user: dict = Depends(require_role("admin"))):
 async def admin_approve(pid: str, user: dict = Depends(require_role("admin"))):
     pending = await db.pending_verifications.find_one({"id": pid})
     if not pending: raise HTTPException(404, "Not found.")
-    await db.users.update_one({"id": pending["userId"]}, {"$set": {"verified": True}})
-    await db.pending_verifications.delete_one({"id": pid})
+    if pending.get("status") in ("approved", "rejected"):
+        raise HTTPException(409, "This request was already resolved.")
+    target = await db.users.find_one({"id": pending["userId"]})
+    if not target:
+        raise HTTPException(404, "User not found.")
+
+    if target["role"] == "bank":
+        # Create a bank document
+        bank_id = new_id("bank")
+        bank_doc = {
+            "id": bank_id,
+            "name": target["name"],
+            "type": target.get("bankType", "Private"),
+            "city": target.get("city", ""),
+            "address": target.get("address", ""),
+            "lat": target.get("registeredLat", 0),
+            "lng": target.get("registeredLng", 0),
+            "loc": target.get("hospitalLoc"),
+            "contactPhone": target.get("contactPhone", ""),
+            "licenseNumber": target.get("licenseNumber", ""),
+            "lastStockUpdateAt": now_iso(),
+            "source": "registration",
+        }
+        await db.banks.insert_one(bank_doc)
+        await db.users.update_one({"id": target["id"]}, {"$set": {
+            "verified": True, "verificationStatus": "approved", "bankId": bank_id,
+        }})
+    elif target["role"] == "hospital":
+        updates = {"verified": True, "verificationStatus": "approved"}
+        # If the user registered with coordinates, make sure hospitalLoc is set
+        if target.get("registeredLat") and target.get("registeredLng"):
+            updates["hospitalLoc"] = {
+                "type": "Point",
+                "coordinates": [target["registeredLng"], target["registeredLat"]],
+            }
+        await db.users.update_one({"id": target["id"]}, {"$set": updates})
+    else:
+        await db.users.update_one({"id": target["id"]}, {"$set": {
+            "verified": True, "verificationStatus": "approved",
+        }})
+
+    await db.pending_verifications.update_one({"id": pid}, {"$set": {
+        "status": "approved", "resolvedAt": now_iso(), "resolvedBy": user["name"],
+    }})
     return {"ok": True}
 
 @api.post("/admin/verifications/{pid}/reject")
 async def admin_reject(pid: str, reason: str = Body("", embed=True),
                        user: dict = Depends(require_role("admin"))):
-    await db.pending_verifications.delete_one({"id": pid})
+    if not reason or len(reason.strip()) < 5:
+        raise HTTPException(400, "Enter a reason.")
+    pending = await db.pending_verifications.find_one({"id": pid})
+    if not pending: raise HTTPException(404, "Not found.")
+    if pending.get("status") in ("approved", "rejected"):
+        raise HTTPException(409, "This request was already resolved.")
+    await db.users.update_one({"id": pending["userId"]}, {"$set": {
+        "verified": False, "verificationStatus": "rejected",
+    }})
+    await db.pending_verifications.update_one({"id": pid}, {"$set": {
+        "status": "rejected", "reason": reason.strip(),
+        "resolvedAt": now_iso(), "resolvedBy": user["name"],
+    }})
     return {"ok": True}
 
 @api.get("/admin/users")
@@ -1005,29 +1603,43 @@ async def _run_bag_expiry_sweep():
 
 async def _run_accept_window_sweep():
     now = now_iso()
+    # Cover Critical requests in REQUESTED or MATCHED_NOTIFIED status
+    # that are past acceptDeadline and not yet escalated
     cur = db.requests.find({
-        "urgency": "Critical", "status": "MATCHED_NOTIFIED",
-        "acceptDeadline": {"$lt": now}, "escalatedToDonors": False,
+        "urgency": "Critical",
+        "status": {"$in": ["REQUESTED", "MATCHED_NOTIFIED"]},
+        "acceptDeadline": {"$lt": now},
+        "escalatedToDonors": {"$ne": True},
     })
     async for r in cur:
-        await db.requests.update_one({"id": r["id"]}, {"$set": {"escalatedToDonors": True}})
-        hosp = await db.users.find_one({"id": r["hospitalId"]})
-        if hosp and hosp.get("hospitalLoc"):
-            donors = await db.users.find({
-                "role": "donor", "availableForAlerts": True, "verified": True,
-                "bloodGroup": r["bloodGroup"],
-                "hospitalLoc": {
-                    "$near": {
-                        "$geometry": hosp["hospitalLoc"],
-                        "$maxDistance": DONOR_ESCALATION_RADIUS_KM * 1000,
-                    }
-                },
-            }).to_list(50)
-            for d in donors:
-                await _notify(d["id"],
-                              f"Critical need: {r['bloodGroup']} {r['units']} units nearby",
-                              kind="critical", data={"requestId": r["id"]})
-        await hub.to_user(r["hospitalId"], "request.escalated_to_donors", {"request": req_doc_safe(r)})
+        logger.info("Accept window expired for Critical request %s, escalating to donors", r["id"])
+        await _escalate_request_to_donors(r)
+
+
+async def _recover_locked_requests():
+    """Find requests stuck in _LOCKED_ for >60s and restore their previous status."""
+    cutoff = (now_dt() - timedelta(seconds=60)).isoformat()
+    cur = db.requests.find({"status": "_LOCKED_", "lockedAt": {"$lt": cutoff}})
+    async for r in cur:
+        # Restore to the last status before the lock
+        hist = r.get("statusHistory", [])
+        prev_status = hist[-1]["status"] if hist else "REQUESTED"
+        await db.requests.update_one(
+            {"id": r["id"], "status": "_LOCKED_"},
+            {"$set": {"status": prev_status, "lockedAt": None}},
+        )
+        logger.warning("Recovered locked request %s to status %s", r["id"], prev_status)
+
+
+async def _background_sweep_loop():
+    """Background loop that runs the accept-window sweep every 10 seconds."""
+    while True:
+        try:
+            await _run_accept_window_sweep()
+            await _recover_locked_requests()
+        except Exception as e:
+            logger.error("Background sweep error: %s", e)
+        await asyncio.sleep(10)
 
 # ---------- WebSocket ----------
 
@@ -1039,107 +1651,332 @@ async def ws_endpoint(ws: WebSocket, token: str = Query(...)):
         await ws.close(code=1008)
         return
     user_id, role = payload["sub"], payload["role"]
+    # Check the user is still valid and verified
+    user = await db.users.find_one({"id": user_id})
+    if not user:
+        await ws.close(code=1008)
+        return
+    if payload.get("role") != user.get("role"):
+        await ws.close(code=1008)
+        return
+    if user.get("role") in ("hospital", "bank") and not user.get("verified", False):
+        await ws.close(code=1008)
+        return
     await hub.connect(ws, user_id, role)
     try:
-        while True:
-            await ws.receive_text()
+        # Send pings every 25 seconds; read in a loop
+        async def ping_loop():
+            while True:
+                await asyncio.sleep(25)
+                try:
+                    await ws.send_json({"event": "ping"})
+                except Exception:
+                    break
+        ping_task = asyncio.create_task(ping_loop())
+        try:
+            while True:
+                await asyncio.wait_for(ws.receive_text(), timeout=60)
+        except asyncio.TimeoutError:
+            pass  # client unresponsive, disconnect
+        finally:
+            ping_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await ping_task
     except WebSocketDisconnect:
-        hub.disconnect(ws, user_id, role)
+        pass
     except Exception:
+        pass
+    finally:
         hub.disconnect(ws, user_id, role)
 
 # ---------- seed ----------
 
 async def _wipe_and_seed():
     for col in ("users", "banks", "bags", "requests", "notifications",
-                "pending_verifications", "events"):
+                "pending_verifications", "events", "donor_responses"):
         await db[col].delete_many({})
     await _seed()
 
-async def _seed():
-    bank_names = {
-        "Mumbai": ["City Central Blood Bank", "Seaview Community Blood Bank", "Marine Lines Hospital Blood Bank"],
-        "Pune": ["Deccan Blood Services", "Kothrud Charitable Blood Bank", "Shivajinagar Govt. Blood Centre"],
-        "Nagpur": ["Orange City Blood Bank", "Maharajbagh Hospital Blood Bank", "Dharampeth Charitable Blood Centre"],
-        "Nashik": ["Gangapur Blood Services", "Panchvati Govt. Blood Bank", "Nashik Road Community Blood Bank"],
-        "Chhatrapati Sambhajinagar": ["Deogiri Blood Bank", "Garkheda Govt. Blood Centre", "Jalna Road Charitable Blood Bank"],
-    }
-    types = ["Govt", "Private", "Charitable"]
-    banks_by_id: Dict[str, dict] = {}
-    for city in CITIES:
-        center_lat, center_lng = CITY_CENTERS[city]
-        for i, name in enumerate(bank_names[city]):
-            lat = center_lat + (random.random() - 0.5) * 0.08
-            lng = center_lng + (random.random() - 0.5) * 0.08
-            b = {
-                "id": new_id("bank"), "name": name, "type": types[i % 3],
-                "city": city, "address": f"Plot {i+1}, Main Road, {city}",
-                "lat": lat, "lng": lng,
-                "loc": {"type": "Point", "coordinates": [lng, lat]},
-                "contactPhone": "+91 90000 00000",
-                "lastStockUpdateAt": (now_dt() - timedelta(minutes=random.randint(0, 90))).isoformat(),
-            }
-            banks_by_id[b["id"]] = b
-    await db.banks.insert_many(list(banks_by_id.values()))
 
-    # Bags: 10 per bank, random distribution
+# Component-based expiry / shelf-life for seed
+_COMPONENT_SHELF = {"PLATELETS": 5, "RED_CELLS": 42, "PLASMA": 365, "WHOLE_BLOOD": 35}
+_COMPONENT_EXPIRY_MIN = {"PLATELETS": 1, "RED_CELLS": 5, "PLASMA": 30, "WHOLE_BLOOD": 5}
+_COMPONENT_EXPIRY_MAX = {"PLATELETS": 5, "RED_CELLS": 42, "PLASMA": 365, "WHOLE_BLOOD": 35}
+
+_SIZE_TIER_BAG_COUNT = {"large": 90, "medium": 70, "small": 55}
+
+_BG_WEIGHTS = {"O+": 35, "B+": 25, "A+": 20, "AB+": 5, "O-": 5, "A-": 4, "B-": 4, "AB-": 2}
+_COMP_WEIGHTS = {"RED_CELLS": 60, "PLASMA": 20, "PLATELETS": 12, "WHOLE_BLOOD": 8}
+
+async def _seed():
+    rng = random.Random(20261206)  # Deterministic seed — MUST be this value
+
+    # Load bank data from the JSON file
+    banks_path = Path(__file__).parent / "data" / "banks_maharashtra.json"
+    with open(banks_path) as f:
+        bank_data = json.load(f)
+
+    # Hospital location: Marine Drive, Mumbai
+    hosp_lat, hosp_lng = 18.944, 72.823
+
+    # Create bank documents
+    bank_docs: Dict[str, dict] = {}
+    for bd in bank_data:
+        b_id = new_id("bank")
+        b = {
+            "id": b_id, "name": bd["name"], "type": bd["type"],
+            "city": bd["city"], "address": bd["address"],
+            "lat": bd["latitude"], "lng": bd["longitude"],
+            "loc": {"type": "Point", "coordinates": [bd["longitude"], bd["latitude"]]},
+            "contactPhone": bd["contactPhone"],
+            "licenseNumber": bd.get("license", ""),
+            "lastStockUpdateAt": (now_dt() - timedelta(minutes=rng.randint(0, 90))).isoformat(),
+            "source": bd.get("source", "placeholder"),
+            "sizeTier": bd.get("sizeTier", "medium"),
+        }
+        bank_docs[b_id] = b
+    await db.banks.insert_many(list(bank_docs.values()))
+
+    # Identify Mumbai banks and sort by distance from demo hospital
+    mumbai_banks = [b for b in bank_docs.values() if b["city"] == "Mumbai"]
+    mumbai_banks.sort(key=lambda b: haversine_km(hosp_lat, hosp_lng, b["lat"], b["lng"]))
+    nearest_bank = mumbai_banks[0] if len(mumbai_banks) >= 1 else None
+    second_bank = mumbai_banks[1] if len(mumbai_banks) >= 2 else None
+    far_bank = mumbai_banks[2] if len(mumbai_banks) >= 3 else None
+
+    # Build weighted pools
+    bg_pool = []
+    for g, w in _BG_WEIGHTS.items():
+        bg_pool.extend([g] * w)
+    comp_pool = []
+    for c, w in _COMP_WEIGHTS.items():
+        comp_pool.extend([c] * w)
+
+    # Generate bags for all banks
     bags: List[dict] = []
-    for b in banks_by_id.values():
-        for _ in range(10):
-            group = random.choice(BLOOD_GROUPS)
-            comp = random.choice(COMPONENTS)
-            collected = now_dt() - timedelta(days=random.randint(0, 25))
-            expires = collected + timedelta(days=35 + random.randint(0, 10))
+    for b in bank_docs.values():
+        tier = b.get("sizeTier", "medium")
+        num_bags = _SIZE_TIER_BAG_COUNT.get(tier, 70)
+        for _ in range(num_bags):
+            group = rng.choice(bg_pool)
+            comp = rng.choice(comp_pool)
+            # Expiry range based on component
+            exp_min = _COMPONENT_EXPIRY_MIN[comp]
+            exp_max = _COMPONENT_EXPIRY_MAX[comp]
+            days_until_expiry = rng.randint(exp_min, exp_max)
+            shelf_life = _COMPONENT_SHELF[comp]
+            expires = now_dt() + timedelta(days=days_until_expiry)
+            collected = expires - timedelta(days=shelf_life)
+            # Ensure collection date is not in the future
+            if collected > now_dt():
+                collected = now_dt() - timedelta(days=rng.randint(0, 2))
             bags.append({
                 "id": new_id("bag"), "bankId": b["id"],
                 "bloodGroup": group, "component": comp, "status": "AVAILABLE",
                 "collectedOn": collected.isoformat(), "expiresOn": expires.isoformat(),
                 "reservedForRequestId": None,
             })
-    # Planted scenarios: nearest Mumbai bank has zero O-; one Mumbai bank has 4 units expiring in 2-4 days
-    mumbai_banks = [b for b in banks_by_id.values() if b["city"] == "Mumbai"]
-    if mumbai_banks:
-        nearest = mumbai_banks[0]
-        bags = [bg for bg in bags if not (bg["bankId"] == nearest["id"] and bg["bloodGroup"] == "O-")]
-        if len(mumbai_banks) > 1:
-            expiring_bank = mumbai_banks[1]
-            for i in range(4):
-                bags.append({
-                    "id": new_id("bag"), "bankId": expiring_bank["id"],
-                    "bloodGroup": "A+", "component": "RED_CELLS", "status": "AVAILABLE",
-                    "collectedOn": (now_dt() - timedelta(days=30)).isoformat(),
-                    "expiresOn": (now_dt() + timedelta(days=2 + i * 0.6)).isoformat(),
+
+    # Guarantee: every Mumbai bank has at least 4 each of O+, A+, B+ red cells
+    for mb in mumbai_banks:
+        for grp in ["O+", "A+", "B+"]:
+            existing = [bg for bg in bags if bg["bankId"] == mb["id"]
+                        and bg["bloodGroup"] == grp and bg["component"] == "RED_CELLS"]
+            while len(existing) < 4:
+                collected = now_dt() - timedelta(days=rng.randint(0, 20))
+                expires = collected + timedelta(days=35)
+                bag = {
+                    "id": new_id("bag"), "bankId": mb["id"],
+                    "bloodGroup": grp, "component": "RED_CELLS", "status": "AVAILABLE",
+                    "collectedOn": collected.isoformat(), "expiresOn": expires.isoformat(),
                     "reservedForRequestId": None,
-                })
+                }
+                bags.append(bag)
+                existing.append(bag)
+
+    # (a) Nearest bank: ZERO O- bags of every component
+    if nearest_bank:
+        bags = [bg for bg in bags if not (bg["bankId"] == nearest_bank["id"] and bg["bloodGroup"] == "O-")]
+        o_neg = [bg for bg in bags if bg["bankId"] == nearest_bank["id"] and bg["bloodGroup"] == "O-"]
+        assert len(o_neg) == 0, f"SEED ASSERTION FAILED: Nearest bank still has {len(o_neg)} O- bags"
+
+    # (b) Second bank: exactly 4 A+ red-cell bags expiring in 2, 3, 3, 4 days (in addition to normal)
+    if second_bank:
+        for exp_days in [2, 3, 3, 4]:
+            bags.append({
+                "id": new_id("bag"), "bankId": second_bank["id"],
+                "bloodGroup": "A+", "component": "RED_CELLS", "status": "AVAILABLE",
+                "collectedOn": (now_dt() - timedelta(days=33)).isoformat(),
+                "expiresOn": (now_dt() + timedelta(days=exp_days)).isoformat(),
+                "reservedForRequestId": None,
+            })
+
+    # (c) Far bank: at least 12 O- red cells and 6 O- platelets
+    if far_bank:
+        far_o_neg_rc = [bg for bg in bags if bg["bankId"] == far_bank["id"]
+                        and bg["bloodGroup"] == "O-" and bg["component"] == "RED_CELLS"]
+        while len(far_o_neg_rc) < 12:
+            collected = now_dt() - timedelta(days=rng.randint(0, 20))
+            expires = collected + timedelta(days=35)
+            bag = {
+                "id": new_id("bag"), "bankId": far_bank["id"],
+                "bloodGroup": "O-", "component": "RED_CELLS", "status": "AVAILABLE",
+                "collectedOn": collected.isoformat(), "expiresOn": expires.isoformat(),
+                "reservedForRequestId": None,
+            }
+            bags.append(bag)
+            far_o_neg_rc.append(bag)
+        far_o_neg_pl = [bg for bg in bags if bg["bankId"] == far_bank["id"]
+                        and bg["bloodGroup"] == "O-" and bg["component"] == "PLATELETS"]
+        while len(far_o_neg_pl) < 6:
+            collected = now_dt() - timedelta(days=rng.randint(0, 2))
+            expires = now_dt() + timedelta(days=rng.randint(1, 5))
+            bag = {
+                "id": new_id("bag"), "bankId": far_bank["id"],
+                "bloodGroup": "O-", "component": "PLATELETS", "status": "AVAILABLE",
+                "collectedOn": collected.isoformat(), "expiresOn": expires.isoformat(),
+                "reservedForRequestId": None,
+            }
+            bags.append(bag)
+            far_o_neg_pl.append(bag)
+        assert len(far_o_neg_rc) >= 12, f"SEED: Far bank has {len(far_o_neg_rc)} O- RC"
+        assert len(far_o_neg_pl) >= 6, f"SEED: Far bank has {len(far_o_neg_pl)} O- PLT"
+
+    # (d) Pune O+ platelets expiring within 3 days; Nashik bank with < 3 O+ platelets
+    pune_banks = [b for b in bank_docs.values() if b["city"] == "Pune"]
+    nashik_banks = [b for b in bank_docs.values() if b["city"] == "Nashik"]
+    if pune_banks:
+        target_pune = pune_banks[0]
+        pune_o_pl = [bg for bg in bags if bg["bankId"] == target_pune["id"]
+                     and bg["bloodGroup"] == "O+" and bg["component"] == "PLATELETS"]
+        while len([x for x in pune_o_pl if (datetime.fromisoformat(x["expiresOn"].replace("Z", "+00:00")) - now_dt()).days <= 3]) < 8:
+            collected = now_dt() - timedelta(days=rng.randint(2, 4))
+            expires = now_dt() + timedelta(days=rng.randint(1, 3))
+            bag = {
+                "id": new_id("bag"), "bankId": target_pune["id"],
+                "bloodGroup": "O+", "component": "PLATELETS", "status": "AVAILABLE",
+                "collectedOn": collected.isoformat(), "expiresOn": expires.isoformat(),
+                "reservedForRequestId": None,
+            }
+            bags.append(bag)
+            pune_o_pl.append(bag)
+    if nashik_banks:
+        target_nashik = nashik_banks[-1]  # pick one bank
+        # Remove excess O+ platelets from this Nashik bank
+        nash_o_pl = [bg for bg in bags if bg["bankId"] == target_nashik["id"]
+                     and bg["bloodGroup"] == "O+" and bg["component"] == "PLATELETS"]
+        while len(nash_o_pl) >= 3:
+            bags.remove(nash_o_pl.pop())
+
     await db.bags.insert_many(bags)
+
+    # SEED REPORT
+    logger.info("=" * 70)
+    logger.info("SEED REPORT")
+    logger.info("%-40s %-6s %5s %5s %5s %5s", "Bank", "City", "Dist", "Bags", "O-", "Exp5d")
+    for b in bank_docs.values():
+        b_bags = [bg for bg in bags if bg["bankId"] == b["id"]]
+        o_neg = [bg for bg in b_bags if bg["bloodGroup"] == "O-"]
+        exp5 = [bg for bg in b_bags if is_expiring_soon(bg["expiresOn"])]
+        dist_str = ""
+        if b["city"] == "Mumbai":
+            dist_str = f"{haversine_km(hosp_lat, hosp_lng, b['lat'], b['lng']):.1f}"
+        logger.info("%-40s %-6s %5s %5d %5d %5d",
+                     b["name"][:40], b["city"][:6], dist_str, len(b_bags), len(o_neg), len(exp5))
+    logger.info("=" * 70)
 
     # Demo users
     demo_pw = hash_password("demo1234")
-    hosp_bank = mumbai_banks[0]["id"] if mumbai_banks else None
-    hosp_lat, hosp_lng = 19.03, 72.83
+    nearest_bank_id = nearest_bank["id"] if nearest_bank else None
+    second_bank_id = second_bank["id"] if second_bank else None
+    far_bank_id = far_bank["id"] if far_bank else None
     users = [
         {"id": new_id("user"), "email": "hospital@demo.bloodlink", "passwordHash": demo_pw,
          "role": "hospital", "name": "Lotus Care Hospital", "city": "Mumbai",
-         "address": "34 Marine Drive, Mumbai", "contactPhone": "+91 90000 12345",
+         "address": "Marine Drive, Mumbai 400020", "contactPhone": "+91 22 2281 0001",
          "hospitalLoc": {"type": "Point", "coordinates": [hosp_lng, hosp_lat]},
-         "verified": True, "authProvider": "password", "createdAt": now_iso()},
+         "verified": True, "verificationStatus": "approved",
+         "authProvider": "password", "createdAt": now_iso()},
         {"id": new_id("user"), "email": "bank@demo.bloodlink", "passwordHash": demo_pw,
-         "role": "bank", "name": "City Central Blood Bank", "bankId": hosp_bank,
-         "city": "Mumbai", "address": "Fort, Mumbai", "licenseNumber": "MH-BB-23917",
-         "contactPhone": "+91 90000 22345",
-         "verified": True, "authProvider": "password", "createdAt": now_iso()},
+         "role": "bank", "name": "City Central Blood Bank", "bankId": nearest_bank_id,
+         "city": "Mumbai", "address": nearest_bank["address"] if nearest_bank else "",
+         "licenseNumber": "MH-BB-23917", "contactPhone": "+91 22 2265 0001",
+         "verified": True, "verificationStatus": "approved",
+         "authProvider": "password", "createdAt": now_iso()},
+        {"id": new_id("user"), "email": "bank2@demo.bloodlink", "passwordHash": demo_pw,
+         "role": "bank", "name": "Seaview Community Blood Bank", "bankId": second_bank_id,
+         "city": "Mumbai", "address": second_bank["address"] if second_bank else "",
+         "licenseNumber": "MH-BB-24105", "contactPhone": "+91 22 2642 0002",
+         "verified": True, "verificationStatus": "approved",
+         "authProvider": "password", "createdAt": now_iso()},
+        {"id": new_id("user"), "email": "bank3@demo.bloodlink", "passwordHash": demo_pw,
+         "role": "bank", "name": "Marine Lines Hospital Blood Bank", "bankId": far_bank_id,
+         "city": "Mumbai", "address": far_bank["address"] if far_bank else "",
+         "licenseNumber": "MH-BB-24210", "contactPhone": "+91 22 2838 0003",
+         "verified": True, "verificationStatus": "approved",
+         "authProvider": "password", "createdAt": now_iso()},
         {"id": new_id("user"), "email": "donor@demo.bloodlink", "passwordHash": demo_pw,
          "role": "donor", "name": "Aarav Kulkarni", "bloodGroup": "O+",
-         "city": "Pune", "lastDonationOn": (now_dt() - timedelta(days=95)).isoformat(),
+         "city": "Mumbai", "lastDonationOn": (now_dt() - timedelta(days=95)).isoformat(),
          "phone": "+91 98888 11223", "availableForAlerts": True,
-         "hospitalLoc": {"type": "Point", "coordinates": [CITY_CENTERS["Pune"][1], CITY_CENTERS["Pune"][0]]},
-         "verified": True, "authProvider": "password", "createdAt": now_iso()},
+         "hospitalLoc": {"type": "Point", "coordinates": [hosp_lng + 0.01, hosp_lat + 0.01]},
+         "verified": True, "verificationStatus": "approved",
+         "authProvider": "password", "createdAt": now_iso()},
+        {"id": new_id("user"), "email": "donor2@demo.bloodlink", "passwordHash": demo_pw,
+         "role": "donor", "name": "Priya Deshmukh", "bloodGroup": "O-",
+         "city": "Mumbai", "lastDonationOn": (now_dt() - timedelta(days=100)).isoformat(),
+         "phone": "+91 98888 44556", "availableForAlerts": True,
+         "hospitalLoc": {"type": "Point", "coordinates": [hosp_lng + 0.015, hosp_lat - 0.01]},
+         "verified": True, "verificationStatus": "approved",
+         "authProvider": "password", "createdAt": now_iso()},
+        {"id": new_id("user"), "email": "donor3@demo.bloodlink", "passwordHash": demo_pw,
+         "role": "donor", "name": "Rahul Sharma", "bloodGroup": "A+",
+         "city": "Mumbai", "lastDonationOn": (now_dt() - timedelta(days=30)).isoformat(),
+         "phone": "+91 98888 77889", "availableForAlerts": True,
+         "hospitalLoc": {"type": "Point", "coordinates": [hosp_lng - 0.005, hosp_lat + 0.005]},
+         "verified": True, "verificationStatus": "approved",
+         "authProvider": "password", "createdAt": now_iso()},
         {"id": new_id("user"), "email": "admin@demo.bloodlink", "passwordHash": demo_pw,
          "role": "admin", "name": "BloodLink Admin",
-         "verified": True, "authProvider": "password", "createdAt": now_iso()},
+         "verified": True, "verificationStatus": "approved",
+         "authProvider": "password", "createdAt": now_iso()},
     ]
     await db.users.insert_many(users)
     hospital_user = users[0]
+
+    # Seeded pending verifications — real users with verified=False
+    pend_hosp_id = new_id("user")
+    pend_bank_id = new_id("user")
+    pend_hosp = {
+        "id": pend_hosp_id, "email": "sunrise@hospital.in", "passwordHash": demo_pw,
+        "role": "hospital", "name": "Sunrise Community Hospital", "city": "Pune",
+        "address": "15 MG Road, Pune", "contactPhone": "+91 20 1234 5678",
+        "registeredLat": 18.52, "registeredLng": 73.84,
+        "hospitalLoc": {"type": "Point", "coordinates": [73.84, 18.52]},
+        "verified": False, "verificationStatus": "pending",
+        "authProvider": "password", "createdAt": now_iso(),
+    }
+    pend_bank = {
+        "id": pend_bank_id, "email": "trinity@bloodbank.in", "passwordHash": demo_pw,
+        "role": "bank", "name": "Trinity Blood Services", "city": "Nagpur",
+        "address": "10 Station Road, Nagpur", "contactPhone": "+91 712 999 0000",
+        "licenseNumber": "MH-BB-99901", "bankType": "Private",
+        "registeredLat": 21.15, "registeredLng": 79.08,
+        "hospitalLoc": {"type": "Point", "coordinates": [79.08, 21.15]},
+        "verified": False, "verificationStatus": "pending", "bankId": None,
+        "authProvider": "password", "createdAt": now_iso(),
+    }
+    await db.users.insert_many([pend_hosp, pend_bank])
+    await db.pending_verifications.insert_many([
+        {"id": new_id("pend"), "userId": pend_hosp_id, "role": "hospital",
+         "name": "Sunrise Community Hospital", "city": "Pune",
+         "submittedAt": (now_dt() - timedelta(minutes=200)).isoformat(),
+         "status": "pending"},
+        {"id": new_id("pend"), "userId": pend_bank_id, "role": "bank",
+         "name": "Trinity Blood Services", "city": "Nagpur",
+         "submittedAt": (now_dt() - timedelta(minutes=480)).isoformat(),
+         "status": "pending"},
+    ])
 
     # Six requests across statuses
     def mk_req(**kwargs):
@@ -1153,6 +1990,12 @@ async def _seed():
             "acceptDeadline": (now_dt() + timedelta(minutes=10)).isoformat(),
             "assignedBankId": None, "alertedBankIds": [], "reservedBagIds": [],
             "escalatedToDonors": False,
+            "donorsNotifiedCount": 0,
+            "donorResponses": [],
+            "partialStock": False,
+            "escalatedAt": None,
+            "fulfilledAt": None,
+            "lockedAt": None,
             "statusHistory": [{"status": "REQUESTED", "at": now_iso(), "by": hospital_user["name"]}],
         }
         base.update(kwargs)
@@ -1160,12 +2003,13 @@ async def _seed():
     reqs = [
         mk_req(urgency="Critical", bloodGroup="O-", units=4),
         mk_req(urgency="Urgent", bloodGroup="A+", units=3, status="MATCHED_NOTIFIED",
+               assignedBankId=nearest_bank_id,
                statusHistory=[
                    {"status": "REQUESTED", "at": (now_dt() - timedelta(minutes=8)).isoformat(), "by": hospital_user["name"]},
                    {"status": "MATCHED_NOTIFIED", "at": (now_dt() - timedelta(minutes=6)).isoformat(), "by": "System"},
                ]),
         mk_req(urgency="Standard", bloodGroup="AB+", component="PLASMA", units=1,
-               status="DISPATCHED", assignedBankId=hosp_bank,
+               status="DISPATCHED", assignedBankId=nearest_bank_id,
                statusHistory=[
                    {"status": "REQUESTED", "at": (now_dt() - timedelta(minutes=120)).isoformat(), "by": hospital_user["name"]},
                    {"status": "MATCHED_NOTIFIED", "at": (now_dt() - timedelta(minutes=118)).isoformat(), "by": "System"},
@@ -1173,7 +2017,8 @@ async def _seed():
                    {"status": "DISPATCHED", "at": (now_dt() - timedelta(minutes=45)).isoformat(), "by": "City Central Blood Bank"},
                ]),
         mk_req(urgency="Urgent", bloodGroup="A-", units=2, status="FULFILLED",
-               assignedBankId=hosp_bank,
+               assignedBankId=nearest_bank_id,
+               fulfilledAt=(now_dt() - timedelta(minutes=500)).isoformat(),
                statusHistory=[
                    {"status": "REQUESTED", "at": (now_dt() - timedelta(minutes=600)).isoformat(), "by": hospital_user["name"]},
                    {"status": "MATCHED_NOTIFIED", "at": (now_dt() - timedelta(minutes=598)).isoformat(), "by": "System"},
@@ -1189,16 +2034,6 @@ async def _seed():
         mk_req(urgency="Standard", bloodGroup="B+", units=1),
     ]
     await db.requests.insert_many(reqs)
-
-    # Pending verifications
-    await db.pending_verifications.insert_many([
-        {"id": new_id("pend"), "userId": "x-pending-1", "role": "hospital",
-         "name": "Sunrise Community Hospital", "city": "Pune",
-         "submittedAt": (now_dt() - timedelta(minutes=200)).isoformat()},
-        {"id": new_id("pend"), "userId": "x-pending-2", "role": "bank",
-         "name": "Trinity Blood Services", "city": "Nagpur",
-         "submittedAt": (now_dt() - timedelta(minutes=480)).isoformat()},
-    ])
 
     # Notifications for the bank user
     await db.notifications.insert_many([
@@ -1217,19 +2052,74 @@ app.include_router(api)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
+    allow_origins=PARSED_CORS_ORIGINS,
     allow_methods=["*"], allow_headers=["*"],
 )
 
+# ---------- C5: request-id + logging + security headers ----------
+
+@app.middleware("http")
+async def request_id_and_logging_middleware(request: Request, call_next):
+    req_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
+    request.state.request_id = req_id
+    t0 = time.monotonic()
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("Unhandled [%s] %s %s", req_id, request.method, request.url.path)
+        return JSONResponse(
+            {"detail": "Something went wrong. Please try again."},
+            status_code=500,
+            headers={"X-Request-ID": req_id},
+        )
+    ms = round((time.monotonic() - t0) * 1000)
+    response.headers["X-Request-ID"] = req_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    if request.url.path != "/api/health":
+        logger.info("%s %s %d %dms [%s]", request.method, request.url.path, response.status_code, ms, req_id)
+    return response
+
+# ---------- health ----------
+
+@api.get("/health")
+async def health_check():
+    db_ok = False
+    try:
+        await asyncio.wait_for(db.command("ping"), timeout=2.0)
+        db_ok = True
+    except Exception:
+        pass
+    code = 200 if db_ok else 503
+    return JSONResponse({
+        "status": "ok" if db_ok else "degraded",
+        "db": db_ok,
+        "version": VERSION,
+        "environment": ENVIRONMENT,
+        "seed": SEED_DEMO_DATA,
+    }, status_code=code)
+
+_sweep_task: Optional[asyncio.Task] = None
+
 @app.on_event("startup")
 async def on_startup():
+    global _sweep_task
+    logger.info("BloodLink starting: env=%s seed=%s cors=%s", ENVIRONMENT, SEED_DEMO_DATA, PARSED_CORS_ORIGINS)
     await ensure_indexes()
     if SEED_DEMO_DATA and await db.banks.count_documents({}) == 0:
         logger.info("Seeding BloodLink demo data (SEED_DEMO_DATA=true)...")
         await _seed()
     elif not SEED_DEMO_DATA:
         logger.info("SEED_DEMO_DATA is off — no demo accounts will be created.")
+    # Start background sweep (accept-window + lock recovery) every 10 seconds
+    _sweep_task = asyncio.create_task(_background_sweep_loop())
+    logger.info("Background sweep loop started (every 10s).")
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    global _sweep_task
+    if _sweep_task:
+        _sweep_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await _sweep_task
     mongo.close()

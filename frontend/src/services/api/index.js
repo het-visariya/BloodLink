@@ -38,19 +38,77 @@ function shouldFail() {
   return new URLSearchParams(window.location.search).get("fail") === "1";
 }
 
+let _sessionExpiredHandled = false;
+
+function _clearSession() {
+  try { window.localStorage.removeItem(TOKEN_KEY); } catch { /* ignore */ }
+  try { window.localStorage.removeItem(USER_KEY); } catch { /* ignore */ }
+}
+
+function _handleSessionExpiry() {
+  if (_sessionExpiredHandled) return;
+  _sessionExpiredHandled = true;
+  _clearSession();
+  // Toast + redirect — only once per page load
+  try {
+    // If BLToast is available, show it
+    const event = new CustomEvent("bloodlink:session-expired");
+    window.dispatchEvent(event);
+  } catch { /* ignore */ }
+  const from = encodeURIComponent(window.location.pathname + window.location.search);
+  setTimeout(() => { window.location.href = `/login?from=${from}`; }, 100);
+}
+
 async function http(method, path, body) {
   if (shouldFail()) throw new Error("We could not reach the server.");
   const headers = { "Content-Type": "application/json" };
   const t = getToken();
   if (t) headers.Authorization = `Bearer ${t}`;
-  const res = await fetch(`${BASE}${path}`, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+
+  let res;
+  try {
+    res = await fetch(`${BASE}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    clearTimeout(timeout);
+    if (err.name === "AbortError") {
+      throw new Error("The server is taking too long. Please try again.");
+    }
+    // Retry GET once on network error
+    if (method === "GET") {
+      await new Promise((r) => setTimeout(r, 500));
+      try {
+        const controller2 = new AbortController();
+        const timeout2 = setTimeout(() => controller2.abort(), 15000);
+        res = await fetch(`${BASE}${path}`, {
+          method, headers, signal: controller2.signal,
+        });
+        clearTimeout(timeout2);
+      } catch (err2) {
+        if (err2.name === "AbortError") {
+          throw new Error("The server is taking too long. Please try again.");
+        }
+        throw new Error("We could not reach the server.");
+      }
+    } else {
+      throw new Error("We could not reach the server.");
+    }
+  }
+  clearTimeout(timeout);
+
   let data = null;
   try { data = await res.json(); } catch { /* 204 etc */ }
   if (!res.ok) {
+    if (res.status === 401 && t) {
+      _handleSessionExpiry();
+    }
     const msg = (data && data.detail) || res.statusText || "Something went wrong.";
     const err = new Error(msg);
     err.status = res.status;
@@ -220,6 +278,33 @@ export async function acceptDonation(requestId) {
   return http("POST", `/donors/${user.id}/accept/${requestId}`);
 }
 
+export async function escalateToDonors(requestId) {
+  return http("POST", `/requests/${requestId}/escalate-to-donors`);
+}
+
+export async function escalateRequest(requestId) {
+  return escalateToDonors(requestId);
+}
+
+export async function fulfilRequest(requestId) {
+  return http("POST", `/requests/${requestId}/fulfil`);
+}
+
+// ---------- subscribe helpers ----------
+
+export function onBankIncoming(cb) {
+  return emitter.on("bank:incoming", cb);
+}
+export function onNotification(cb) {
+  return emitter.on("notification:new", cb);
+}
+export function onStockUpdated(cb) {
+  return emitter.on("stock:updated", cb);
+}
+export function onReconnect(cb) {
+  return emitter.on("socket:reconnected", cb);
+}
+
 // ---------- admin ----------
 
 export async function getAdminOverview() {
@@ -291,6 +376,8 @@ const emitter = (() => {
 
 let _socket = null;
 let _reconnectTimer = null;
+let _reconnectDelay = 3000; // exponential backoff: 3s, 6s, 12s, 30s max
+let _disconnectedSince = null;
 
 function openSocket(token) {
   if (typeof window === "undefined" || !token) return;
@@ -301,9 +388,20 @@ function openSocket(token) {
       .replace(/\/+$/, "");
     const ws = new WebSocket(`${base}/ws?token=${encodeURIComponent(token)}`);
     _socket = ws;
+    ws.onopen = () => {
+      // Reset backoff on successful connection
+      const wasDisconnected = _disconnectedSince !== null;
+      _reconnectDelay = 3000;
+      _disconnectedSince = null;
+      if (wasDisconnected) {
+        emitter.emit("socket:reconnected", {});
+      }
+    };
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
+        // Ignore server ping frames
+        if (msg.event === "ping") return;
         const data = msg.data || {};
         if (msg.event === "request.status_changed" && data.request) {
           emitter.emit(`request:${data.request.id}`, data.request);
@@ -313,16 +411,26 @@ function openSocket(token) {
           emitter.emit("bank:incoming", data.request);
         } else if (msg.event === "notification.new") {
           emitter.emit("notification:new", data);
+        } else if (msg.event === "stock.updated") {
+          emitter.emit("stock:updated", data);
         }
       } catch { /* ignore malformed frame */ }
     };
     ws.onclose = () => {
       _socket = null;
-      // Try to reconnect in 3s if we still have a token.
+      if (_disconnectedSince === null) _disconnectedSince = Date.now();
+      // Exponential backoff reconnect
       if (getToken()) {
         if (_reconnectTimer) clearTimeout(_reconnectTimer);
-        _reconnectTimer = setTimeout(() => openSocket(getToken()), 3000);
+        _reconnectTimer = setTimeout(() => openSocket(getToken()), _reconnectDelay);
+        _reconnectDelay = Math.min(_reconnectDelay * 2, 30000);
       }
+      // Fire disconnected event after 5 seconds
+      setTimeout(() => {
+        if (_disconnectedSince && Date.now() - _disconnectedSince >= 5000) {
+          emitter.emit("socket:disconnected", {});
+        }
+      }, 5100);
     };
   } catch { /* ignore */ }
 }
@@ -333,6 +441,7 @@ function closeSocket() {
     try { _socket.close(); } catch { /* ignore */ }
     _socket = null;
   }
+  _disconnectedSince = null;
 }
 
 // Open the socket on module load if we still have a valid token.
