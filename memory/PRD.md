@@ -76,3 +76,11 @@ P1
 - CSV import on inventory (currently placeholder wired into the Add modal)
 - Admin "View bank" modal with stock summary
 - A couple of smaller findings from the Part 2 test report: hide Best-match badge on 0-unit cards, make "Any status/urgency" selectable again, fix "1 units" plural
+
+## Implemented (2026-12-06, Part 4 — real backend)
+- /app/BACKEND_CONTRACT.md documents every endpoint, enum, index, status-transition rule and privacy rule
+- /app/backend/server.py replaces the demo stub with a complete FastAPI + Motor backend: email+password auth with JWT, bcrypt hashing, role guards on every endpoint, WebSocket at /ws?token=, Mongo seed on first boot, 2dsphere + FEFO indexes
+- Reservation is atomic via an optimistic status-lock + bulk update rollback path, so concurrent accepts return "Another bank already accepted this request." exactly as the frontend expects
+- Critical create auto-alerts the top 3 banks, pushes `bank.incoming_request`, and simulates nothing further — real banks do the work from here
+- .emergent/crons.yml schedules bag-expiry, accept-window and donor-eligibility sweeps every 15 min (daily for eligibility); each endpoint validates `WEBHOOK_CRON_SECRET` and returns 2xx immediately
+- The mock service is gone; frontend/src/services/api/index.js is now a thin HTTP + WebSocket client with the same function names, so every page keeps working unchanged

@@ -1,0 +1,22 @@
+crons:
+  - name: bag-expiry-sweep
+    description: "Marks AVAILABLE bags whose expiry has passed as EXPIRED and emits stock-changed events"
+    cron: "*/15 * * * *"
+    endpoint: "{{BASE_URL}}/api/cron/bag-expiry-sweep"
+    method: POST
+    # Cron endpoints must ack 2xx immediately; enqueue/background the actual work.
+    enabled: true
+  - name: accept-window-sweep
+    description: "Escalates Critical requests past their accept deadline to nearby eligible donors"
+    cron: "*/15 * * * *"
+    endpoint: "{{BASE_URL}}/api/cron/accept-window-sweep"
+    method: POST
+    # Cron endpoints must ack 2xx immediately; enqueue/background the actual work.
+    enabled: true
+  - name: donor-eligibility-tick
+    description: "Daily recomputation of donor eligibility windows at 02:00 UTC"
+    cron: "0 2 * * *"
+    endpoint: "{{BASE_URL}}/api/cron/donor-eligibility-tick"
+    method: POST
+    # Cron endpoints must ack 2xx immediately; enqueue/background the actual work.
+    enabled: true
