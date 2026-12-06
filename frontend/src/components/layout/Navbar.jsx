@@ -19,8 +19,9 @@ const PUBLIC_LINKS = [
 
 const ROLE_LINKS = {
   hospital: [
-    { to: "/hospital", label: "Overview" },
-    { to: "/hospital/requests", label: "Requests" },
+    { to: "/hospital", label: "Dashboard" },
+    { to: "/hospital/new", label: "New request" },
+    { to: "/hospital/requests", label: "My requests" },
   ],
   bank: [
     { to: "/bank", label: "Overview" },

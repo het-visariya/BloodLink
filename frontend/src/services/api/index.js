@@ -23,10 +23,24 @@ import {
   isExpiringSoon,
 } from "@/lib/constants";
 
-const STORAGE_KEY = "bloodlink.demoState.v1";
+const STORAGE_KEY = "bloodlink.demoState.v2";
 const USER_KEY = "bloodlink.currentUser.v1";
 
 // ---------- helpers ----------
+
+// Blood-group compatibility for red cells (recipient -> acceptable donor groups).
+// Used to surface a Compatible-alternative card when the exact group is out.
+// Ordered: safest alternatives first.
+const RED_CELL_COMPATIBILITY = {
+  "A+": ["A-", "O+", "O-"],
+  "A-": ["O-"],
+  "B+": ["B-", "O+", "O-"],
+  "B-": ["O-"],
+  "AB+": ["AB-", "A+", "A-", "B+", "B-", "O+", "O-"],
+  "AB-": ["A-", "B-", "O-"],
+  "O+": ["O-"],
+  "O-": [],
+};
 
 function delay(min = 300, max = 700) {
   const ms = Math.round(min + Math.random() * (max - min));
@@ -176,7 +190,7 @@ function seed() {
       role: ROLES.HOSPITAL,
       email: DEMO_ACCOUNTS.hospital.email,
       password: DEMO_ACCOUNTS.hospital.password,
-      name: "Harmony Multispeciality Hospital",
+      name: "Lotus Care Hospital",
       city: "Mumbai",
       address: "34 Marine Drive, Mumbai",
       contactPhone: "+91 90000 12345",
@@ -235,7 +249,7 @@ function seed() {
     assignedBankId: null,
     reservedBagIds: [],
     escalatedToDonors: false,
-    statusHistory: [{ status: REQUEST_STATUS.REQUESTED, at: nowISO(), by: "Harmony Multispeciality Hospital" }],
+    statusHistory: [{ status: REQUEST_STATUS.REQUESTED, at: nowISO(), by: "Lotus Care Hospital" }],
     ...overrides,
   });
 
@@ -247,7 +261,7 @@ function seed() {
       bloodGroup: "A+",
       units: 3,
       statusHistory: [
-        { status: REQUEST_STATUS.REQUESTED, at: addMinutes(nowISO(), -8), by: "Harmony Multispeciality Hospital" },
+        { status: REQUEST_STATUS.REQUESTED, at: addMinutes(nowISO(), -8), by: "Lotus Care Hospital" },
         { status: REQUEST_STATUS.MATCHED_NOTIFIED, at: addMinutes(nowISO(), -6), by: "System" },
       ],
       createdAt: addMinutes(nowISO(), -8),
@@ -260,7 +274,7 @@ function seed() {
       units: 2,
       assignedBankId: expiringBankMumbai.id,
       statusHistory: [
-        { status: REQUEST_STATUS.REQUESTED, at: addMinutes(nowISO(), -30), by: "Harmony Multispeciality Hospital" },
+        { status: REQUEST_STATUS.REQUESTED, at: addMinutes(nowISO(), -30), by: "Lotus Care Hospital" },
         { status: REQUEST_STATUS.MATCHED_NOTIFIED, at: addMinutes(nowISO(), -29), by: "System" },
         { status: REQUEST_STATUS.ACCEPTED_RESERVED, at: addMinutes(nowISO(), -20), by: expiringBankMumbai.name },
       ],
@@ -274,7 +288,7 @@ function seed() {
       units: 1,
       assignedBankId: nearestMumbaiBank.id,
       statusHistory: [
-        { status: REQUEST_STATUS.REQUESTED, at: addMinutes(nowISO(), -120), by: "Harmony Multispeciality Hospital" },
+        { status: REQUEST_STATUS.REQUESTED, at: addMinutes(nowISO(), -120), by: "Lotus Care Hospital" },
         { status: REQUEST_STATUS.MATCHED_NOTIFIED, at: addMinutes(nowISO(), -118), by: "System" },
         { status: REQUEST_STATUS.ACCEPTED_RESERVED, at: addMinutes(nowISO(), -110), by: nearestMumbaiBank.name },
         { status: REQUEST_STATUS.DISPATCHED, at: addMinutes(nowISO(), -45), by: nearestMumbaiBank.name },
@@ -289,11 +303,11 @@ function seed() {
       units: 2,
       assignedBankId: mumbaiBanks[2].id,
       statusHistory: [
-        { status: REQUEST_STATUS.REQUESTED, at: addMinutes(nowISO(), -600), by: "Harmony Multispeciality Hospital" },
+        { status: REQUEST_STATUS.REQUESTED, at: addMinutes(nowISO(), -600), by: "Lotus Care Hospital" },
         { status: REQUEST_STATUS.MATCHED_NOTIFIED, at: addMinutes(nowISO(), -598), by: "System" },
         { status: REQUEST_STATUS.ACCEPTED_RESERVED, at: addMinutes(nowISO(), -580), by: mumbaiBanks[2].name },
         { status: REQUEST_STATUS.DISPATCHED, at: addMinutes(nowISO(), -520), by: mumbaiBanks[2].name },
-        { status: REQUEST_STATUS.FULFILLED, at: addMinutes(nowISO(), -500), by: "Harmony Multispeciality Hospital" },
+        { status: REQUEST_STATUS.FULFILLED, at: addMinutes(nowISO(), -500), by: "Lotus Care Hospital" },
       ],
       createdAt: addMinutes(nowISO(), -600),
     }),
@@ -304,8 +318,8 @@ function seed() {
       component: "WHOLE_BLOOD",
       units: 1,
       statusHistory: [
-        { status: REQUEST_STATUS.REQUESTED, at: addMinutes(nowISO(), -200), by: "Harmony Multispeciality Hospital" },
-        { status: REQUEST_STATUS.CANCELLED, at: addMinutes(nowISO(), -195), by: "Harmony Multispeciality Hospital" },
+        { status: REQUEST_STATUS.REQUESTED, at: addMinutes(nowISO(), -200), by: "Lotus Care Hospital" },
+        { status: REQUEST_STATUS.CANCELLED, at: addMinutes(nowISO(), -195), by: "Lotus Care Hospital" },
       ],
       createdAt: addMinutes(nowISO(), -200),
     }),
@@ -330,7 +344,7 @@ function seed() {
   ];
 
   const notifications = [
-    { id: uid("n"), read: false, at: addMinutes(nowISO(), -3), text: "A new request from Harmony Multispeciality Hospital needs attention." },
+    { id: uid("n"), read: false, at: addMinutes(nowISO(), -3), text: "A new request from Lotus Care Hospital needs attention." },
     { id: uid("n"), read: false, at: addMinutes(nowISO(), -45), text: "Stock for A+ red cells is low." },
     { id: uid("n"), read: true, at: addMinutes(nowISO(), -600), text: "Welcome to BloodLink." },
   ];
@@ -515,55 +529,130 @@ export async function createRequest(payload) {
     status: REQUEST_STATUS.REQUESTED,
     requiredBy: payload.requiredBy || addMinutes(nowISO(), 180),
     note: payload.note || "",
+    deliveryAddress: payload.deliveryAddress || user?.address || "",
     createdAt: nowISO(),
     acceptDeadline: addMinutes(nowISO(), windowMin),
     assignedBankId: null,
+    alertedBankIds: [],
     reservedBagIds: [],
     escalatedToDonors: false,
     statusHistory: [{ status: REQUEST_STATUS.REQUESTED, at: nowISO(), by: user?.name || "Hospital" }],
   };
   state.requests.unshift(req);
   saveState(state);
+
+  // Critical: auto-alert the top 3 banks right away (fire-and-forget).
+  if (req.urgency === URGENCY.CRITICAL) {
+    // Use the same matching algorithm, synchronously-ish via a short delay.
+    setTimeout(async () => {
+      try {
+        const matches = await getMatches(req.id);
+        const top3 = matches
+          .filter((m) => !m.isCompatibleAlternative && m.unitsAvailable > 0)
+          .slice(0, 3);
+        const freshReq = state.requests.find((r) => r.id === req.id);
+        if (!freshReq) return;
+        freshReq.alertedBankIds = top3.map((m) => m.bank.id);
+        pushStatus(freshReq, REQUEST_STATUS.MATCHED_NOTIFIED, "System");
+        saveState(state);
+        // Pick the first alerted bank and simulate acceptance a few seconds later.
+        if (top3[0]) scheduleDemoAcceptance(req.id, top3[0].bank);
+      } catch {
+        // swallow — demo-only simulation
+      }
+    }, 400);
+  }
   return req;
 }
 
-export async function getMatches(requestId) {
+export async function getMatches(requestId, options = {}) {
   await delay();
   if (shouldFail()) throw new Error("We could not load matches.");
+  const { radiusKm = 10, sortBy = "best", includeAlternatives = true } = options;
+
   const req = state.requests.find((r) => r.id === requestId);
   if (!req) throw new Error("Request not found.");
   const user = state.users.find((u) => u.id === req.hospitalId);
   const hospitalCity = user?.city || "Mumbai";
   const banks = state.banks.filter((b) => b.city === hospitalCity);
-  const matches = banks.map((bank, idx) => {
+
+  function buildMatch(bank, idx, group, isAlt) {
     const availableBags = state.bags.filter(
       (b) =>
         b.bankId === bank.id &&
-        b.bloodGroup === req.bloodGroup &&
+        b.bloodGroup === group &&
         b.component === req.component &&
         b.status === BAG_STATUS.AVAILABLE,
     );
     const expiring = availableBags.filter((b) => isExpiringSoon(b.expiresOn)).length;
+    // Deterministic distance per bank so re-renders don't jump the UI.
+    const seedNum = Array.from(bank.id).reduce((a, c) => a + c.charCodeAt(0), 0);
+    const distanceKm = 1.2 + ((seedNum * 37) % 180) / 20; // 1.2 – 10.2 km
+    const etaMinutes = 6 + Math.round(distanceKm * 2.2);
+    const unitsOk = availableBags.length >= req.units;
     return {
       bank,
-      distanceKm: 1.5 + idx * 2.4,
-      etaMinutes: 8 + idx * 6,
+      distanceKm,
+      etaMinutes,
       unitsAvailable: availableBags.length,
       expiringUnits: expiring,
       rank: idx + 1,
-      reason:
-        availableBags.length === 0
+      reason: isAlt
+        ? "Compatible alternative with units available"
+        : availableBags.length === 0
           ? "No matching units in stock"
-          : expiring > 0
-            ? "Closest and has units expiring soon"
-            : "Closest with healthy stock",
-      isCompatibleAlternative: false,
-      alternativeGroup: null,
+          : !unitsOk
+            ? `Only ${availableBags.length} of ${req.units} units`
+            : expiring > 0
+              ? "Has units expiring soon"
+              : "Enough stock, close by",
+      isCompatibleAlternative: !!isAlt,
+      alternativeGroup: isAlt ? group : null,
     };
-  });
-  matches.sort((a, b) => b.unitsAvailable - a.unitsAvailable || a.distanceKm - b.distanceKm);
-  matches.forEach((m, i) => (m.rank = i + 1));
-  return matches;
+  }
+
+  // 1) Exact-group matches, within radius.
+  let exact = banks
+    .map((bank, idx) => buildMatch(bank, idx, req.bloodGroup, false))
+    .filter((m) => m.distanceKm <= radiusKm);
+
+  // Sort: best = banks with enough stock first, then by distance.
+  function sortBest(list) {
+    return list.sort((a, b) => {
+      const aEnough = a.unitsAvailable >= req.units ? 1 : 0;
+      const bEnough = b.unitsAvailable >= req.units ? 1 : 0;
+      if (aEnough !== bEnough) return bEnough - aEnough;
+      if (a.unitsAvailable !== b.unitsAvailable) return b.unitsAvailable - a.unitsAvailable;
+      return a.distanceKm - b.distanceKm;
+    });
+  }
+  function sortFastest(list) {
+    return list.sort((a, b) => a.etaMinutes - b.etaMinutes);
+  }
+
+  exact = sortBy === "fastest" ? sortFastest(exact) : sortBest(exact);
+  exact.forEach((m, i) => (m.rank = i + 1));
+
+  // 2) Compatible alternatives — ONLY if includeAlternatives AND the hospital's
+  // exact group has zero units across all nearby banks.
+  let alternatives = [];
+  if (includeAlternatives) {
+    const totalExactUnits = exact.reduce((s, m) => s + m.unitsAvailable, 0);
+    if (totalExactUnits === 0) {
+      const altGroups = RED_CELL_COMPATIBILITY[req.bloodGroup] || [];
+      for (const altGroup of altGroups) {
+        const forThisAlt = banks
+          .map((bank, idx) => buildMatch(bank, idx, altGroup, true))
+          .filter((m) => m.distanceKm <= radiusKm && m.unitsAvailable > 0);
+        alternatives = alternatives.concat(forThisAlt);
+      }
+      alternatives =
+        sortBy === "fastest" ? sortFastest(alternatives) : sortBest(alternatives);
+      alternatives.forEach((m, i) => (m.rank = exact.length + i + 1));
+    }
+  }
+
+  return [...exact, ...alternatives];
 }
 
 export async function sendRequestToBank(requestId, bankId) {
@@ -574,7 +663,77 @@ export async function sendRequestToBank(requestId, bankId) {
   req.assignedBankId = bankId;
   pushStatus(req, REQUEST_STATUS.MATCHED_NOTIFIED, "System");
   saveState(state);
+  // Simulate the bank accepting a few seconds later for a live-feeling demo.
+  const bank = state.banks.find((b) => b.id === bankId);
+  if (bank) scheduleDemoAcceptance(req.id, bank);
   return req;
+}
+
+// ---------- demo simulation (bank side) ----------
+// Replace these with real websocket + bank-app actions in production.
+
+const scheduled = new Set();
+
+function scheduleDemoAcceptance(requestId, bank) {
+  if (scheduled.has(requestId)) return;
+  scheduled.add(requestId);
+  const acceptIn = 3500 + Math.random() * 3500; // 3.5 – 7s
+  setTimeout(() => {
+    const req = state.requests.find((r) => r.id === requestId);
+    if (!req || req.status !== REQUEST_STATUS.MATCHED_NOTIFIED) {
+      scheduled.delete(requestId);
+      return;
+    }
+    // Reserve bags.
+    const reserved = reserveBagsForRequest(req, bank.id);
+    req.reservedBagIds = reserved.map((b) => b.id);
+    pushStatus(req, REQUEST_STATUS.ACCEPTED_RESERVED, bank.name);
+    saveState(state);
+    // Schedule dispatch, then fulfilment, for a full timeline demo.
+    setTimeout(() => {
+      const r2 = state.requests.find((r) => r.id === requestId);
+      if (!r2 || r2.status !== REQUEST_STATUS.ACCEPTED_RESERVED) {
+        scheduled.delete(requestId);
+        return;
+      }
+      pushStatus(r2, REQUEST_STATUS.DISPATCHED, bank.name);
+      saveState(state);
+      setTimeout(() => {
+        const r3 = state.requests.find((r) => r.id === requestId);
+        if (!r3 || r3.status !== REQUEST_STATUS.DISPATCHED) {
+          scheduled.delete(requestId);
+          return;
+        }
+        pushStatus(r3, REQUEST_STATUS.FULFILLED, "Hospital");
+        saveState(state);
+        scheduled.delete(requestId);
+      }, 10000 + Math.random() * 5000);
+    }, 8000 + Math.random() * 4000);
+  }, acceptIn);
+}
+
+function reserveBagsForRequest(req, bankId) {
+  const want = req.units;
+  const candidates = state.bags.filter(
+    (b) =>
+      b.bankId === bankId &&
+      b.bloodGroup === req.bloodGroup &&
+      b.component === req.component &&
+      b.status === BAG_STATUS.AVAILABLE,
+  );
+  const picked = candidates.slice(0, want);
+  picked.forEach((b) => (b.status = BAG_STATUS.RESERVED));
+  return picked;
+}
+
+function releaseBagsForRequest(req) {
+  if (!req.reservedBagIds || req.reservedBagIds.length === 0) return;
+  state.bags.forEach((b) => {
+    if (req.reservedBagIds.includes(b.id) && b.status === BAG_STATUS.RESERVED) {
+      b.status = BAG_STATUS.AVAILABLE;
+    }
+  });
+  req.reservedBagIds = [];
 }
 
 export async function getRequest(requestId) {
@@ -601,9 +760,57 @@ export async function cancelRequest(requestId) {
   if (shouldFail()) throw new Error("We could not cancel the request.");
   const req = state.requests.find((r) => r.id === requestId);
   if (!req) throw new Error("Request not found.");
+  releaseBagsForRequest(req);
   pushStatus(req, REQUEST_STATUS.CANCELLED, "Hospital");
   saveState(state);
   return req;
+}
+
+export async function updateRequest(requestId, patch) {
+  await delay();
+  if (shouldFail()) throw new Error("We could not save the request.");
+  const req = state.requests.find((r) => r.id === requestId);
+  if (!req) throw new Error("Request not found.");
+  // Only allow editing the request while it is still at REQUESTED.
+  if (req.status !== REQUEST_STATUS.REQUESTED) {
+    throw new Error("This request can no longer be edited.");
+  }
+  Object.assign(req, patch);
+  saveState(state);
+  emitter.emit(`request:${req.id}`, req);
+  return req;
+}
+
+export async function getHospitalStats(hospitalId) {
+  await delay(150, 300);
+  if (shouldFail()) throw new Error("We could not load your stats.");
+  const now = new Date();
+  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+  const my = state.requests.filter((r) => r.hospitalId === hospitalId);
+  const active = my.filter(
+    (r) =>
+      ![REQUEST_STATUS.FULFILLED, REQUEST_STATUS.CANCELLED].includes(r.status),
+  ).length;
+  const fulfilled = my.filter((r) => {
+    if (r.status !== REQUEST_STATUS.FULFILLED) return false;
+    const lastFulfil = [...r.statusHistory]
+      .reverse()
+      .find((s) => s.status === REQUEST_STATUS.FULFILLED);
+    return lastFulfil && new Date(lastFulfil.at).getTime() >= monthStart;
+  }).length;
+  // Average time (minutes) from REQUESTED -> ACCEPTED_RESERVED across all my accepted requests.
+  const diffs = my
+    .map((r) => {
+      const reqAt = r.statusHistory.find((s) => s.status === REQUEST_STATUS.REQUESTED)?.at;
+      const accAt = r.statusHistory.find((s) => s.status === REQUEST_STATUS.ACCEPTED_RESERVED)?.at;
+      if (!reqAt || !accAt) return null;
+      return (new Date(accAt).getTime() - new Date(reqAt).getTime()) / 60000;
+    })
+    .filter((n) => n != null && n >= 0);
+  const avgAcceptMin = diffs.length
+    ? Math.round(diffs.reduce((s, n) => s + n, 0) / diffs.length)
+    : null;
+  return { active, fulfilledThisMonth: fulfilled, avgAcceptMin };
 }
 
 export function subscribeToRequest(requestId, cb) {
@@ -674,6 +881,10 @@ export async function acceptRequest(requestId, bankName) {
   if (shouldFail()) throw new Error("We could not accept the request.");
   const req = state.requests.find((r) => r.id === requestId);
   if (!req) throw new Error("Request not found.");
+  if (req.assignedBankId && (!req.reservedBagIds || req.reservedBagIds.length === 0)) {
+    const reserved = reserveBagsForRequest(req, req.assignedBankId);
+    req.reservedBagIds = reserved.map((b) => b.id);
+  }
   pushStatus(req, REQUEST_STATUS.ACCEPTED_RESERVED, bankName);
   saveState(state);
   return req;

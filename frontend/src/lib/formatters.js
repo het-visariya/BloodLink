@@ -104,3 +104,18 @@ export function initialsFromName(name) {
   const parts = String(name).trim().split(/\s+/).slice(0, 2);
   return parts.map((p) => p[0]?.toUpperCase() || "").join("") || "BL";
 }
+
+/**
+ * Greeting based on current IST hour.
+ *   < 12:00 "Good morning"
+ *   < 17:00 "Good afternoon"
+ *   else    "Good evening"
+ */
+export function getGreetingIST(date = new Date()) {
+  const utcMs = date.getTime() + date.getTimezoneOffset() * 60 * 1000;
+  const istMs = utcMs + 5.5 * 60 * 60 * 1000;
+  const h = new Date(istMs).getUTCHours();
+  if (h < 12) return "Good morning";
+  if (h < 17) return "Good afternoon";
+  return "Good evening";
+}

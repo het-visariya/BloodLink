@@ -8,6 +8,11 @@ import Login from "@/pages/Login";
 import Register from "@/pages/Register";
 import NotFound from "@/pages/NotFound";
 import RoleHome from "@/pages/RoleHome";
+import HospitalDashboard from "@/pages/hospital/HospitalDashboard";
+import NewRequest from "@/pages/hospital/NewRequest";
+import MatchResults from "@/pages/hospital/MatchResults";
+import RequestTracking from "@/pages/hospital/RequestTracking";
+import MyRequests from "@/pages/hospital/MyRequests";
 
 import { AuthProvider } from "@/hooks/useAuth";
 import { ToastProvider } from "@/components/ui/BLToast";
@@ -29,7 +34,39 @@ export default function App() {
               path="/hospital"
               element={
                 <RouteGuard role={ROLES.HOSPITAL}>
-                  <RoleHome role={ROLES.HOSPITAL} />
+                  <HospitalDashboard />
+                </RouteGuard>
+              }
+            />
+            <Route
+              path="/hospital/new"
+              element={
+                <RouteGuard role={ROLES.HOSPITAL}>
+                  <NewRequest />
+                </RouteGuard>
+              }
+            />
+            <Route
+              path="/hospital/requests"
+              element={
+                <RouteGuard role={ROLES.HOSPITAL}>
+                  <MyRequests />
+                </RouteGuard>
+              }
+            />
+            <Route
+              path="/hospital/request/:id/matches"
+              element={
+                <RouteGuard role={ROLES.HOSPITAL}>
+                  <MatchResults />
+                </RouteGuard>
+              }
+            />
+            <Route
+              path="/hospital/request/:id"
+              element={
+                <RouteGuard role={ROLES.HOSPITAL}>
+                  <RequestTracking />
                 </RouteGuard>
               }
             />
@@ -37,7 +74,7 @@ export default function App() {
               path="/hospital/*"
               element={
                 <RouteGuard role={ROLES.HOSPITAL}>
-                  <RoleHome role={ROLES.HOSPITAL} />
+                  <HospitalDashboard />
                 </RouteGuard>
               }
             />

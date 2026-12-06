@@ -163,6 +163,27 @@ body {
   animation: bl-toast-in 200ms ease-out;
 }
 
+/* Critical card: 4px left border in critical rose, flat on the left corners,
+   rounded 12px on the right corners. */
+.bl-critical-card {
+  border-left: 4px solid var(--bl-critical-fg);
+  border-radius: 0 12px 12px 0;
+}
+
+/* Critical-state subtle pulse (opacity only, 1.5s). Disabled for reduced motion. */
+@keyframes bl-critical-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+.bl-critical-pulse {
+  animation: bl-critical-pulse 1.5s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .bl-critical-pulse {
+    animation: none;
+  }
+}
+
 /* Transition only specific properties, 150ms (per design rules) */
 .bl-transition {
   transition:
