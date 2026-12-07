@@ -13,8 +13,9 @@ import EmptyState from "@/components/ui/EmptyState";
 import ErrorState from "@/components/ui/ErrorState";
 import FreshnessLabel from "@/components/domain/FreshnessLabel";
 import CountdownTimer from "@/components/domain/CountdownTimer";
+import { SimulatedInventoryBadge, DirectoryContact } from "@/components/domain/ProvenanceBadge";
 import MapView from "@/components/domain/MapView";
-import { getRequest, getMatches, sendRequestToBank, getBankSummary, escalateRequest } from "@/services/api";
+import { getRequest, getMatches, sendRequestToBank, getBankSummary, escalateRequest, subscribeToStockUpdates } from "@/services/api";
 import { useToast } from "@/components/ui/BLToast";
 import {
   CRITICAL_ACCEPT_WINDOW_SECONDS,
@@ -71,22 +72,27 @@ export default function MatchResults() {
     load();
   }, [load]);
 
+  // Real-time: refresh match list when any bank stock changes
+  const [freshAt, setFreshAt] = useState(null);
+  useEffect(() => {
+    const off = subscribeToStockUpdates(() => {
+      load().then(() => setFreshAt(new Date().toISOString()));
+    });
+    return off;
+  }, [load]);
+
   const sortedMatches = useMemo(() => {
-    // Keep exact matches above alternatives, then apply the selected sort inside each group.
     const exact = matches.filter((m) => !m.isCompatibleAlternative);
     const alt = matches.filter((m) => m.isCompatibleAlternative);
     const cmp =
       sortBy === "fastest"
         ? (a, b) => a.etaMinutes - b.etaMinutes
         : (a, b) => {
-            const aEnough = a.unitsAvailable >= (request?.units || 1) ? 1 : 0;
-            const bEnough = b.unitsAvailable >= (request?.units || 1) ? 1 : 0;
-            if (aEnough !== bEnough) return bEnough - aEnough;
-            if (a.unitsAvailable !== b.unitsAvailable) return b.unitsAvailable - a.unitsAvailable;
-            return a.distanceKm - b.distanceKm;
+            // Use server-computed rank (already applies Q<1 after Q==1 rule)
+            return (a.rank || 0) - (b.rank || 0);
           };
     return [...[...exact].sort(cmp), ...[...alt].sort(cmp)];
-  }, [matches, sortBy, request?.units]);
+  }, [matches, sortBy]);
 
   const pins = useMemo(
     () =>
@@ -115,7 +121,13 @@ export default function MatchResults() {
       setSentBankIds((s) => new Set([...s, bank.id]));
       toast.success(`Request sent to ${bank.name}`);
     } catch (err) {
-      toast.error(err.message || "We could not notify the bank.");
+      const msg = err.message || "We could not notify the bank.";
+      if (msg.includes("no longer has enough")) {
+        toast.warning("Stock just changed. Showing updated banks.");
+        load();
+      } else {
+        toast.error(msg);
+      }
     }
   }
 
@@ -226,8 +238,8 @@ export default function MatchResults() {
 
         {/* Toolbar */}
         <div className="mt-6 flex items-center justify-between gap-3 flex-wrap">
-          <h2 className="text-[20px] leading-7 font-medium">
-            Closest banks for your request
+          <h2 className="text-[20px] leading-7 font-medium flex items-center gap-2">
+            Closest banks for your request <SimulatedInventoryBadge />
           </h2>
           <div
             role="radiogroup"
@@ -411,19 +423,24 @@ export default function MatchResults() {
                               {(COMPONENTS[request.component] || request.component).toLowerCase()} available
                             </span>
                             <BLBadge variant={stockClass}>{stockLabel}</BLBadge>
+                            {m.matchScore != null && (
+                              <span className="text-[11px] text-zinc-500" data-testid={`match-score-${m.bank.id}`}>
+                                Score {m.matchScore}
+                              </span>
+                            )}
                           </div>
                           {m.expiringUnits > 0 ? (
                             <div className="mt-2">
                               <BLBadge variant="expiring">
-                                {m.expiringUnits} units expire in 3 days
+                                {m.expiringUnits} unit{m.expiringUnits !== 1 ? "s" : ""} expiring within 5 days
                               </BLBadge>
                             </div>
                           ) : null}
                           <div className="mt-2">
-                            <FreshnessLabel updatedAt={m.bank.lastStockUpdateAt} />
+                            <FreshnessLabel updatedAt={freshAt || m.bank.lastStockUpdateAt} />
                           </div>
-                          <p className="mt-2 text-[13px] text-[var(--bl-text-secondary)]">
-                            {m.reason}
+                          <p className="mt-2 text-[13px] text-[var(--bl-text-secondary)]" data-testid={`match-reason-${m.bank.id}`}>
+                            {m.reason || m.reasonCode}
                           </p>
                           {m.isCompatibleAlternative ? (
                             <div
@@ -470,6 +487,16 @@ export default function MatchResults() {
                     </article>
                   );
                 })}
+                {/* Note when no alternatives possible for WHOLE_BLOOD/PLATELETS */}
+                {request && sortedMatches.every((m) => m.unitsAvailable === 0 || m.isCompatibleAlternative) &&
+                  !sortedMatches.some((m) => m.isCompatibleAlternative) &&
+                  (request.component === "WHOLE_BLOOD" || request.component === "PLATELETS") && (
+                  <BLCard className="border-amber-500/30" data-testid="no-alt-note">
+                    <p className="text-sm text-zinc-300">
+                      Exact group not in stock. Ask a nearby bank about alternatives.
+                    </p>
+                  </BLCard>
+                )}
               </div>
 
               {/* Map (desktop sticky) */}
@@ -565,9 +592,8 @@ function BankDetails({ bank }) {
       </div>
       <div>
         <div className="text-[13px] text-[var(--bl-text-secondary)]">Phone</div>
-        <div className="text-sm inline-flex items-center gap-2">
-          <Phone className="h-4 w-4" strokeWidth={1.5} />
-          +91 90000 00000
+        <div className="text-sm">
+          <DirectoryContact phone={bank.contactPhone || "Not listed"} />
         </div>
       </div>
       <div>

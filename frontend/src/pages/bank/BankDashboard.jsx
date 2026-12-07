@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState, useRef } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Plus, Inbox } from "lucide-react";
 import Navbar from "@/components/layout/Navbar";
+import { playTwoToneBeep } from "@/components/layout/Navbar";
 import Footer from "@/components/layout/Footer";
 import PageContainer from "@/components/layout/PageContainer";
 import BLCard from "@/components/ui/BLCard";
@@ -12,6 +13,7 @@ import EmptyState from "@/components/ui/EmptyState";
 import ErrorState from "@/components/ui/ErrorState";
 import FreshnessLabel from "@/components/domain/FreshnessLabel";
 import CountdownTimer from "@/components/domain/CountdownTimer";
+import { SimulatedInventoryBadge } from "@/components/domain/ProvenanceBadge";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/components/ui/BLToast";
 import {
@@ -19,6 +21,7 @@ import {
   getBankSummary,
   listBankRequests,
   bankAcceptRequest,
+  subscribeToBankIncoming,
 } from "@/services/api";
 import {
   BLOOD_GROUPS,
@@ -63,8 +66,44 @@ export default function BankDashboard() {
     load();
   }, [load]);
 
+  // ── Critical alert sound: beep on new incoming Critical, repeat ×3 max ──
+  const critTimerRef = useRef(null);
+  const critCountRef = useRef(0);
+  useEffect(() => {
+    const off = subscribeToBankIncoming((req) => {
+      if (req?.urgency !== "Critical") return;
+      if (sessionStorage.getItem("bl_sound_alerts") !== "on") return;
+      // Clear any prior repeat cycle
+      if (critTimerRef.current) clearInterval(critTimerRef.current);
+      critCountRef.current = 0;
+      playTwoToneBeep();
+      critCountRef.current = 1;
+      critTimerRef.current = setInterval(() => {
+        if (critCountRef.current >= 3 || sessionStorage.getItem("bl_sound_alerts") !== "on") {
+          clearInterval(critTimerRef.current);
+          critTimerRef.current = null;
+          return;
+        }
+        playTwoToneBeep();
+        critCountRef.current += 1;
+      }, 20000);
+      load(); // refresh incoming list
+    });
+    return () => {
+      off();
+      if (critTimerRef.current) clearInterval(critTimerRef.current);
+    };
+  }, [load]);
+
+  // Stop repeating sound when user acknowledges (accepts a request)
+  function stopCriticalSound() {
+    if (critTimerRef.current) { clearInterval(critTimerRef.current); critTimerRef.current = null; }
+    critCountRef.current = 0;
+  }
+
   async function onAccept(req) {
     setBusyId(req.id);
+    stopCriticalSound();
     try {
       await bankAcceptRequest(user.bankId, bank.name, req.id);
       toast.success("Units reserved.");
@@ -191,8 +230,8 @@ export default function BankDashboard() {
             )}
           </div>
           <aside className="lg:col-span-2">
-            <h2 className="text-[20px] leading-7 font-medium mb-4">
-              Stock by blood group
+            <h2 className="text-[20px] leading-7 font-medium mb-4 flex items-center gap-2">
+              Stock by blood group <SimulatedInventoryBadge />
             </h2>
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-4 gap-2">
               {BLOOD_GROUPS.map((g) => {

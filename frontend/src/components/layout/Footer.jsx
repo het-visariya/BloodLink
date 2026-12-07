@@ -9,6 +9,7 @@ const PRODUCT_LINKS = [
   { to: "#how-it-works", label: "How it works" },
   { to: "/login", label: "Log in" },
   { to: "/register", label: "Register" },
+  { to: "/about-data", label: "About data" },
 ];
 
 const ROLE_LINKS = [
@@ -85,6 +86,7 @@ export default function Footer() {
             <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer" className="underline">OpenStreetMap</a> contributors.
             Routing powered by{" "}
             <a href="https://www.geoapify.com/" target="_blank" rel="noopener noreferrer" className="underline">Geoapify</a>.
+            Real-time updates via WebSockets.
           </p>
           <button
             type="button"

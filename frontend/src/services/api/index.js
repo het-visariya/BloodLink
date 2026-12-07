@@ -317,6 +317,10 @@ export async function getAdminOverviewV2({ city } = {}) {
 export async function getMapPins() {
   return http("GET", `/admin/map`);
 }
+export async function getDistrictStats() {
+  return http("GET", `/meta/district-stats`);
+}
+
 export async function listPendingVerifications() {
   return http("GET", `/admin/verifications`);
 }
@@ -413,6 +417,8 @@ function openSocket(token) {
           emitter.emit("notification:new", data);
         } else if (msg.event === "stock.updated") {
           emitter.emit("stock:updated", data);
+        } else if (msg.event === "bank.stock_changed") {
+          emitter.emit("bank:stock_changed", data);
         }
       } catch { /* ignore malformed frame */ }
     };
@@ -452,4 +458,18 @@ if (typeof window !== "undefined") {
 
 export function subscribeToRequest(requestId, cb) {
   return emitter.on(`request:${requestId}`, cb);
+}
+
+export function subscribeToStockUpdates(cb) {
+  const off1 = emitter.on("stock:updated", cb);
+  const off2 = emitter.on("bank:stock_changed", cb);
+  return () => { off1(); off2(); };
+}
+
+export function subscribeToBankIncoming(cb) {
+  return emitter.on("bank:incoming", cb);
+}
+
+export async function getBankRadar(bankId) {
+  return http("GET", `/banks/${bankId}/radar`);
 }

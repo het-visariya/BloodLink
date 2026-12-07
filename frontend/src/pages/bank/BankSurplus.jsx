@@ -11,6 +11,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/components/ui/BLToast";
 import { getSurplusSuggestions } from "@/services/api";
 import { COMPONENTS } from "@/lib/constants";
+import { SimulatedInventoryBadge } from "@/components/domain/ProvenanceBadge";
 
 export default function BankSurplus() {
   const { user } = useAuth();
@@ -45,8 +46,8 @@ export default function BankSurplus() {
       <Navbar variant="role" />
       <main className="flex-1 py-8 lg:py-12">
         <PageContainer>
-          <h1 className="text-[24px] leading-8 sm:text-[28px] sm:leading-9 font-medium">
-            Units nearing expiry
+          <h1 className="text-[24px] leading-8 sm:text-[28px] sm:leading-9 font-medium flex items-center gap-2">
+            Units nearing expiry <SimulatedInventoryBadge />
           </h1>
           <div className="mt-6">
             {status === "loading" ? (

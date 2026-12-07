@@ -18,6 +18,7 @@ import {
   listDonorHistory,
   acceptDonation,
 } from "@/services/api";
+import { SimulatedInventoryBadge } from "@/components/domain/ProvenanceBadge";
 import { CITIES, COMPONENTS, URGENCY } from "@/lib/constants";
 import { formatDate, formatRelative, formatUnits } from "@/lib/formatters";
 
@@ -203,8 +204,8 @@ export default function DonorHome() {
 
             {/* Nearby requests */}
             <section>
-              <h2 className="text-[20px] leading-7 font-medium mb-3">
-                Nearby requests
+              <h2 className="text-[20px] leading-7 font-medium mb-3 flex items-center gap-2">
+                Nearby requests <SimulatedInventoryBadge />
               </h2>
               {status === "loading" ? (
                 <BLSkeleton className="h-28 w-full rounded-[12px]" />

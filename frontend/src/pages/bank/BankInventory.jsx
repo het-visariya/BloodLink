@@ -15,6 +15,7 @@ import BLChipGroup from "@/components/ui/BLChipGroup";
 import BLStepper from "@/components/ui/BLStepper";
 import BloodGroupChips from "@/components/domain/BloodGroupChips";
 import EmptyState from "@/components/ui/EmptyState";
+import { SimulatedInventoryBadge } from "@/components/domain/ProvenanceBadge";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/components/ui/BLToast";
 import {
@@ -133,8 +134,8 @@ export default function BankInventory() {
       <main className="flex-1 py-8 lg:py-12">
         <PageContainer>
           <div className="flex items-center justify-between gap-3 flex-wrap">
-            <h1 className="text-[24px] leading-8 sm:text-[28px] sm:leading-9 font-medium">
-              Inventory
+            <h1 className="text-[24px] leading-8 sm:text-[28px] sm:leading-9 font-medium flex items-center gap-2">
+              Inventory <SimulatedInventoryBadge />
             </h1>
             <BLButton leftIcon={Plus} onClick={() => setAddOpen(true)} data-testid="inventory-add-btn">
               Add blood units

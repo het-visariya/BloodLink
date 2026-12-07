@@ -70,6 +70,8 @@ CITY_CENTERS = {
     "Nashik": (19.9975, 73.7898),
     "Chhatrapati Sambhajinagar": (19.8762, 75.3433),
 }
+# ⚠️ CLINICAL REVIEW REQUIRED: These compatibility tables must be verified
+# by a licensed clinician before any real use.
 RED_CELL_COMPAT = {
     "A+": ["A-", "O+", "O-"], "A-": ["O-"],
     "B+": ["B-", "O+", "O-"], "B-": ["O-"],
@@ -77,6 +79,36 @@ RED_CELL_COMPAT = {
     "AB-": ["A-", "B-", "O-"],
     "O+": ["O-"], "O-": [],
 }
+# PLASMA: ABO rule only, Rh ignored. Excludes the exact group itself.
+PLASMA_COMPAT = {
+    "O+":  ["O-", "A+", "A-", "B+", "B-", "AB+", "AB-"],
+    "O-":  ["O+", "A+", "A-", "B+", "B-", "AB+", "AB-"],
+    "A+":  ["A-", "AB+", "AB-"],
+    "A-":  ["A+", "AB+", "AB-"],
+    "B+":  ["B-", "AB+", "AB-"],
+    "B-":  ["B+", "AB+", "AB-"],
+    "AB+": ["AB-"],
+    "AB-": ["AB+"],
+}
+# Ranking weights per urgency (expiry-aware ranking)
+MATCH_WEIGHTS = {
+    "Standard": {"wD": 0.40, "wQ": 0.25, "wE": 0.35},
+    "Urgent":   {"wD": 0.50, "wQ": 0.35, "wE": 0.15},
+}
+
+def compatible_alternatives(group: str, component: str) -> list:
+    """Return compatible alternative blood groups for a request.
+    RED_CELLS: standard red-cell compatibility table.
+    PLASMA: ABO rule only, Rh ignored.
+    WHOLE_BLOOD / PLATELETS: no automatic alternatives (empty list).
+    ⚠️ This table must be reviewed by a clinician before any real use.
+    """
+    if component == "RED_CELLS":
+        return RED_CELL_COMPAT.get(group, [])
+    elif component == "PLASMA":
+        return PLASMA_COMPAT.get(group, [])
+    # WHOLE_BLOOD, PLATELETS: no automatic alternatives
+    return []
 
 logger = logging.getLogger("bloodlink")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -670,34 +702,57 @@ async def compute_matches(req: dict, radius_km: float, sort_by: str, include_alt
     banks = await db.banks.aggregate(pipeline).to_list(50)
 
     is_critical = req.get("urgency") == "Critical"
+    urgency = req.get("urgency", "Standard")
+    weights = MATCH_WEIGHTS.get(urgency, MATCH_WEIGHTS["Standard"])
+    now = now_dt()
 
     async def build(bank: dict, group: str, is_alt: bool, idx: int) -> dict:
         bags = await db.bags.find({
             "bankId": bank["id"], "bloodGroup": group,
             "component": req["component"], "status": "AVAILABLE",
         }).to_list(500)
-        expiring = sum(1 for b in bags if is_expiring_soon(b["expiresOn"]))
-        dist_km = (bank.get("distanceMeters", (idx + 1) * 1500) / 1000.0)
-        # Preliminary estimate ETA (will be replaced for top 5)
-        est = estimate_eta(dist_km)
         n = len(bags)
         enough = n >= req["units"]
+        dist_km = (bank.get("distanceMeters", (idx + 1) * 1500) / 1000.0)
+        est = estimate_eta(dist_km)
 
+        # Expiring usable: units whose expiry is between 2 and 5 days from now
+        # (units under 2 days excluded — cannot be transported and used safely)
+        expiring_usable = 0
+        soonest_days = None
+        expiring_total = 0
+        for b in bags:
+            try:
+                exp = datetime.fromisoformat(b["expiresOn"].replace("Z", "+00:00"))
+                days_left = (exp - now).total_seconds() / 86400
+                if 0 <= days_left <= 5:
+                    expiring_total += 1
+                if 2 <= days_left <= 5:
+                    expiring_usable += 1
+                    if soonest_days is None or days_left < soonest_days:
+                        soonest_days = days_left
+            except Exception:
+                pass
+
+        # Score: S = wD×D + wQ×Q + wE×E
+        D = max(0.0, 1 - dist_km / radius_km) if radius_km > 0 else 0.0
+        Q = min(1.0, n / max(req["units"], 1))
+        E = min(1.0, expiring_usable / max(req["units"], 1))
+        S = weights["wD"] * D + weights["wQ"] * Q + weights["wE"] * E
+        match_score = min(100, max(0, round(S * 100)))
+
+        # Build specific reason text
         if is_alt:
-            reason = "Compatible alternative with units available"
+            reason = f"Compatible alternative ({group}). Needs clinical verification before use."
         elif n == 0:
             reason = "No matching units in stock"
         elif not enough:
-            reason = f"Only {n} of {req['units']} units"
-        elif expiring > 0:
-            reason = f"Has {expiring} unit{'s' if expiring != 1 else ''} expiring within 5 days"
+            reason = f"Only {n} of {req['units']} units available"
+        elif expiring_usable > 0:
+            d_text = f"{soonest_days:.0f}" if soonest_days is not None else "5"
+            reason = f"{n} units, {expiring_usable} expire in {d_text} days. Using them first reduces wastage."
         else:
-            reason = "Enough stock, close by"
-
-        distance_factor = (1.0 / (dist_km + 1)) * 2
-        stock_ratio = min(n / max(req["units"], 1), 2)
-        expiry_bonus = 0.5 if expiring > 0 else 0.0
-        score = distance_factor + stock_ratio + expiry_bonus
+            reason = f"{n} units available, {dist_km:.1f} km away"
 
         return {
             "bank": {k: bank[k] for k in ("id", "name", "type", "city", "address",
@@ -707,31 +762,31 @@ async def compute_matches(req: dict, radius_km: float, sort_by: str, include_alt
             "etaMinutes": est["etaMinutes"],
             "etaSource": "estimate",
             "unitsAvailable": n,
-            "expiringUnits": expiring,
+            "expiringUnits": expiring_total,
+            "expiringUsableUnits": expiring_usable,
             "rank": 0,
             "reason": reason,
-            "score": round(score, 4),
+            "reasonCode": reason,
+            "matchScore": match_score,
+            "score": round(S, 4),
             "isCompatibleAlternative": is_alt,
             "alternativeGroup": group if is_alt else None,
+            "_Q": Q,
         }
 
     exact = [await build(b, req["bloodGroup"], False, i) for i, b in enumerate(banks)]
 
     # ── route_eta for top 5 candidates ────────────────────────────────────
     if hosp_lat is not None and exact:
-        # Preliminary rank: sort by score descending
         prelim = sorted(exact, key=lambda m: -m["score"])
-        # Ensure the top 3 by stock are included
         by_stock = sorted(exact, key=lambda m: -m["unitsAvailable"])
         top_ids = set()
         for m in prelim[:5]:
             top_ids.add(m["bank"]["id"])
         for m in by_stock[:3]:
             top_ids.add(m["bank"]["id"])
-        # Collect the candidates (at most ~8, but typically 5)
         top5 = [m for m in exact if m["bank"]["id"] in top_ids][:5]
 
-        # Build coordinate pairs for batch call
         pairs = []
         for m in top5:
             b_lat = m["bank"].get("lat")
@@ -741,7 +796,6 @@ async def compute_matches(req: dict, radius_km: float, sort_by: str, include_alt
             else:
                 pairs.append(None)
 
-        # Call Geoapify concurrently with 2.5s overall timeout
         valid_pairs = [(i, p) for i, p in enumerate(pairs) if p is not None]
         if valid_pairs:
             try:
@@ -749,38 +803,44 @@ async def compute_matches(req: dict, radius_km: float, sort_by: str, include_alt
                     batch_route_eta([p for _, p in valid_pairs]),
                     timeout=2.5,
                 )
-                for (idx, _), result in zip(valid_pairs, results):
-                    m = top5[idx]
+                for (idx_p, _), result in zip(valid_pairs, results):
+                    m = top5[idx_p]
                     m["distanceKm"] = result["distanceKm"]
                     m["etaMinutes"] = result["etaMinutes"]
                     m["etaSource"] = result["source"]
-                    # Recompute score with routed distance
-                    dist_km = result["distanceKm"]
-                    distance_factor = (1.0 / (dist_km + 1)) * 2
-                    stock_ratio = min(m["unitsAvailable"] / max(req["units"], 1), 2)
-                    expiry_bonus = 0.5 if m["expiringUnits"] > 0 else 0.0
-                    m["score"] = round(distance_factor + stock_ratio + expiry_bonus, 4)
+                    new_D = max(0.0, 1 - result["distanceKm"] / radius_km) if radius_km > 0 else 0.0
+                    new_S = weights["wD"] * new_D + weights["wQ"] * m["_Q"] + weights["wE"] * min(1.0, m["expiringUsableUnits"] / max(req["units"], 1))
+                    m["score"] = round(new_S, 4)
+                    m["matchScore"] = min(100, max(0, round(new_S * 100)))
             except asyncio.TimeoutError:
                 logger.warning("Geoapify batch_route_eta timed out for request %s", req["id"])
 
     # ── final sort ────────────────────────────────────────────────────────
     if is_critical:
-        exact = sorted(exact, key=lambda m: m["etaMinutes"])
+        # Critical: rank by etaMinutes ascending, ties broken by more units
+        exact = sorted(exact, key=lambda m: (m["etaMinutes"], -m["unitsAvailable"]))
     else:
         if sort_by == "fastest":
             exact = sorted(exact, key=lambda m: m["etaMinutes"])
         else:
-            exact = sorted(exact, key=lambda m: -m["score"])
+            # Banks with Q < 1 rank AFTER all banks with Q == 1
+            exact = sorted(exact, key=lambda m: (0 if m["_Q"] >= 1.0 else 1, -m["score"]))
 
+    # ── alternatives (component-aware) ────────────────────────────────────
     alts: List[dict] = []
+    req_comp = req.get("component", "RED_CELLS")
     if include_alts and not is_critical and sum(m["unitsAvailable"] for m in exact) == 0:
-        for alt_group in RED_CELL_COMPAT.get(req["bloodGroup"], []):
+        alt_groups = compatible_alternatives(req["bloodGroup"], req_comp)
+        for alt_group in alt_groups:
             for i, b in enumerate(banks):
                 m = await build(b, alt_group, True, i)
                 if m["unitsAvailable"] > 0:
                     alts.append(m)
         alts = sorted(alts, key=lambda m: -m["score"]) if sort_by != "fastest" else sorted(alts, key=lambda m: m["etaMinutes"])
 
+    # Clean up internal fields
+    for m in exact + alts:
+        m.pop("_Q", None)
     for i, m in enumerate(exact): m["rank"] = i + 1
     for i, m in enumerate(alts): m["rank"] = len(exact) + i + 1
     return exact + alts
@@ -805,6 +865,13 @@ async def send_to_bank(rid: str, bankId: str = Body(..., embed=True),
         raise HTTPException(409, "This request can no longer be edited.")
     if not await db.banks.find_one({"id": bankId}, {"_id": 1}):
         raise HTTPException(404, "Bank not found.")
+    # Step 3: re-check bank stock before sending
+    avail = await db.bags.count_documents({
+        "bankId": bankId, "bloodGroup": req["bloodGroup"],
+        "component": req["component"], "status": "AVAILABLE",
+    })
+    if avail < req["units"]:
+        raise HTTPException(409, "This bank no longer has enough units.")
     req["assignedBankId"] = bankId
     push_status(req, "MATCHED_NOTIFIED", "System")
     await db.requests.replace_one({"id": rid}, req)
@@ -951,6 +1018,7 @@ async def bank_accept(rid: str, user: dict = Depends(require_role("bank"))):
         await db.requests.replace_one({"id": rid}, req)
         await emit_request_update(req_doc_safe(req))
         await hub.to_role("admin", "bank.stock_changed", {"bankId": bank_id})
+        await hub.to_role("hospital", "stock.updated", {"bankId": bank_id})
         return {"request": req_doc_safe(req), "bagIds": pick_ids}
     except HTTPException:
         raise
@@ -975,6 +1043,7 @@ async def bank_dispatch(rid: str, user: dict = Depends(require_role("bank"))):
     await db.requests.replace_one({"id": rid}, req)
     await emit_request_update(req_doc_safe(req))
     await hub.to_role("admin", "bank.stock_changed", {"bankId": user.get("bankId")})
+    await hub.to_role("hospital", "stock.updated", {"bankId": user.get("bankId")})
     return req_doc_safe(req)
 
 @api.post("/requests/{rid}/fulfil")
@@ -1188,6 +1257,7 @@ async def bag_set_status(bag_id: str, status: str = Body(..., embed=True),
         raise HTTPException(409, "That status change is not allowed.")
     await db.bags.update_one({"id": bag_id}, {"$set": {"status": nxt}})
     await hub.to_role("admin", "bank.stock_changed", {"bankId": bag["bankId"]})
+    await hub.to_role("hospital", "stock.updated", {"bankId": bag["bankId"]})
     return {"ok": True}
 
 @api.get("/banks/{bid}/stats")
@@ -1247,8 +1317,65 @@ async def bank_surplus(bid: str, user: dict = Depends(require_role("bank"))):
         for k, v in by_key.items()
     ]
 
-# ---------- hospital stats ----------
+@api.get("/banks/{bid}/radar")
+async def bank_radar(bid: str, user: dict = Depends(require_role("bank"))):
+    """Bank Radar: own pin, nearby Critical requests (area only), expiring units."""
+    if user.get("bankId") != bid: raise HTTPException(403, "Not allowed.")
+    bank = await db.banks.find_one({"id": bid}, {"_id": 0})
+    if not bank: raise HTTPException(404, "Bank not found.")
 
+    # Nearby Critical requests within 25 km — NEVER reveal hospital identity
+    nearby_critical = []
+    crit_reqs = await db.requests.find({
+        "urgency": "Critical",
+        "status": {"$in": ["REQUESTED", "MATCHED_NOTIFIED"]},
+    }, {"_id": 0}).to_list(100)
+    for r in crit_reqs:
+        hosp = await db.users.find_one({"id": r["hospitalId"]}, {"hospitalLoc": 1, "city": 1})
+        if not hosp or not hosp.get("hospitalLoc"):
+            continue
+        h_loc = hosp["hospitalLoc"]
+        dist = point_distance_km(bank.get("loc"), h_loc)
+        if dist is not None and dist <= 25:
+            nearby_critical.append({
+                "id": r["id"],
+                "bloodGroup": r["bloodGroup"],
+                "component": r["component"],
+                "units": r["units"],
+                "urgency": r["urgency"],
+                "city": r.get("city", hosp.get("city", "")),
+                "distanceKm": round(dist, 1),
+                "acceptDeadline": r.get("acceptDeadline"),
+                "createdAt": r.get("createdAt"),
+                # Area marker: approximate location (city center), never exact hospital
+                "areaLat": CITY_CENTERS.get(hosp.get("city", ""), (0, 0))[0],
+                "areaLng": CITY_CENTERS.get(hosp.get("city", ""), (0, 0))[1],
+            })
+
+    # Units expiring within 5 days grouped by group/component
+    bags = await db.bags.find({"bankId": bid, "status": "AVAILABLE"}).to_list(2000)
+    expiring_groups: Dict[str, dict] = {}
+    for b in bags:
+        if is_expiring_soon(b["expiresOn"]):
+            key = f"{b['bloodGroup']}|{b['component']}"
+            if key not in expiring_groups:
+                expiring_groups[key] = {
+                    "bloodGroup": b["bloodGroup"], "component": b["component"],
+                    "units": 0, "soonestExpiry": b["expiresOn"],
+                }
+            expiring_groups[key]["units"] += 1
+            if b["expiresOn"] < expiring_groups[key]["soonestExpiry"]:
+                expiring_groups[key]["soonestExpiry"] = b["expiresOn"]
+    expiring_list = sorted(expiring_groups.values(), key=lambda x: x["soonestExpiry"])
+
+    return {
+        "bank": {"id": bank["id"], "name": bank["name"], "lat": bank["lat"],
+                 "lng": bank["lng"], "city": bank.get("city", "")},
+        "nearbyCritical": nearby_critical,
+        "expiringUnits": expiring_list,
+    }
+
+# ---------- hospital stats ----------
 @api.get("/hospitals/{hid}/stats")
 async def hospital_stats(hid: str, user: dict = Depends(require_role("hospital"))):
     if user["id"] != hid: raise HTTPException(403, "Not allowed.")
@@ -1454,6 +1581,22 @@ async def donor_accept(did: str, rid: str, user: dict = Depends(require_role("do
         "request": req_doc_safe(fresh or req, caller_role="donor"),
     }
 
+
+# ---------- meta / district stats ----------
+
+# District name aliases: maps alternative spellings to canonical display name
+_DISTRICT_ALIASES = {
+    "aurangabad": "Chhatrapati Sambhajinagar",
+    "osmanabad": "Dharashiv",
+}
+
+@api.get("/meta/district-stats")
+async def get_district_stats(user: dict = Depends(current_user)):
+    """Return 35 Maharashtra district stats. Any logged-in user."""
+    docs = await db.district_stats.find({}, {"_id": 0}).to_list(50)
+    return docs
+
+
 # ---------- admin ----------
 
 @api.get("/admin/overview")
@@ -1643,6 +1786,7 @@ async def _run_bag_expiry_sweep():
         await db.bags.update_one({"id": b["id"]}, {"$set": {"status": "EXPIRED"}})
     for bid in affected_banks:
         await hub.to_role("admin", "bank.stock_changed", {"bankId": bid})
+        await hub.to_role("hospital", "stock.updated", {"bankId": bid})
 
 async def _run_accept_window_sweep():
     now = now_iso()
@@ -1736,7 +1880,7 @@ async def ws_endpoint(ws: WebSocket, token: str = Query(...)):
 
 async def _wipe_and_seed():
     for col in ("users", "banks", "bags", "requests", "notifications",
-                "pending_verifications", "events", "donor_responses"):
+                "pending_verifications", "events", "donor_responses", "district_stats"):
         await db[col].delete_many({})
     await _seed()
 
@@ -1754,28 +1898,109 @@ _COMP_WEIGHTS = {"RED_CELLS": 60, "PLASMA": 20, "PLATELETS": 12, "WHOLE_BLOOD": 
 async def _seed():
     rng = random.Random(20261206)  # Deterministic seed — MUST be this value
 
-    # Load bank data from the JSON file
+    # ── STEP 7: Load and validate showcase banks ─────────────────────────
     banks_path = Path(__file__).parent / "data" / "banks_maharashtra.json"
     with open(banks_path) as f:
         bank_data = json.load(f)
 
+    MH_LAT = (15.6, 22.1)
+    MH_LNG = (72.6, 80.9)
+    SHOWCASE_CITIES = {"Mumbai", "Pune", "Nagpur", "Nashik", "Chhatrapati Sambhajinagar"}
+    SYNTHETIC_NAMES = {"demo", "test", "example", "placeholder", "sample", "fictional"}
+    city_counts: Dict[str, int] = {}
+    seen_keys: set = set()
+    seen_names_by_city: Dict[str, set] = {}
+
+    for bd in bank_data:
+        lat, lng = bd["latitude"], bd["longitude"]
+        assert MH_LAT[0] <= lat <= MH_LAT[1] and MH_LNG[0] <= lng <= MH_LNG[1], \
+            f"SEED FAIL: Bank '{bd['name']}' coords ({lat},{lng}) outside Maharashtra bounds"
+        key = bd["key"]
+        assert key not in seen_keys, f"SEED FAIL: Duplicate bank key '{key}'"
+        seen_keys.add(key)
+        city = bd["city"]
+        city_counts[city] = city_counts.get(city, 0) + 1
+        name_lower = bd["name"].lower()
+        city_names = seen_names_by_city.setdefault(city, set())
+        assert name_lower not in city_names, f"SEED FAIL: Duplicate name '{bd['name']}' in {city}"
+        city_names.add(name_lower)
+        for syn in SYNTHETIC_NAMES:
+            assert syn not in name_lower, f"SEED FAIL: Synthetic name detected: '{bd['name']}'"
+
+    for sc in SHOWCASE_CITIES:
+        cnt = city_counts.get(sc, 0)
+        assert cnt >= 3, f"SEED FAIL: {sc} has only {cnt} banks (need >= 3)"
+
+    # ── Load district stats ──────────────────────────────────────────────
+    dist_path = Path(__file__).parent / "data" / "maharashtra_district_blood_summary.json"
+    with open(dist_path) as f:
+        dist_data = json.load(f)
+    seen_districts: set = set()
+    dist_docs = []
+    for row in dist_data:
+        d = row["district_display"]
+        assert d not in seen_districts, f"SEED FAIL: Duplicate district '{d}'"
+        seen_districts.add(d)
+        # Hide component_separation_percent when quality flag is set
+        quality_flags = row.get("data_quality_flags", "") or ""
+        show_comp_sep = row.get("component_separation_percent_display")
+        if "do not display" in quality_flags.lower():
+            show_comp_sep = None
+        dist_docs.append({
+            "id": new_id("dist"),
+            "district": d,
+            "districtSource": row.get("district_source", d),
+            "appCity": row.get("app_city", ""),
+            "hqLat": row.get("hq_lat_approx"),
+            "hqLng": row.get("hq_lng_approx"),
+            "totalCentres": row.get("total_centres"),
+            "annualCollectionUnits": row.get("annual_collection_units"),
+            "voluntaryUnitsPerYear": row.get("voluntary_units_per_year"),
+            "replacementUnitsPerYear": row.get("replacement_units_per_year"),
+            "voluntaryDonationPercent": row.get("voluntary_donation_percent"),
+            "componentSeparationPercentDisplay": show_comp_sep,
+            "unitsPerCentreYear": row.get("units_per_centre_year"),
+            "unitsPerCentreDay": row.get("units_per_centre_day"),
+            "sizeTier": row.get("size_tier", "small"),
+            "dataQualityFlags": quality_flags,
+            "source": "historical_aggregate",
+            "provenance": "real_directory",
+            "sourceAttribution": row.get("source", ""),
+        })
+    assert len(dist_docs) == 35, f"SEED FAIL: Expected 35 districts, got {len(dist_docs)}"
+    await db.district_stats.insert_many(dist_docs)
+
+    # ── Map district size tiers to banks ─────────────────────────────────
+    dist_tier_map: Dict[str, str] = {}
+    for dd in dist_docs:
+        dist_tier_map[dd["district"]] = dd["sizeTier"]
+        # Also map source district name
+        dist_tier_map[dd["districtSource"]] = dd["sizeTier"]
+
     # Hospital location: Marine Drive, Mumbai
     hosp_lat, hosp_lng = 18.944, 72.823
 
-    # Create bank documents
+    # ── Create bank documents ────────────────────────────────────────────
     bank_docs: Dict[str, dict] = {}
     for bd in bank_data:
         b_id = new_id("bank")
+        district = bd.get("district", "")
+        tier = dist_tier_map.get(district, "medium")
         b = {
-            "id": b_id, "name": bd["name"], "type": bd["type"],
-            "city": bd["city"], "address": bd["address"],
+            "id": b_id, "key": bd["key"],
+            "name": bd["name"], "type": bd["type"],
+            "city": bd["city"], "district": district,
+            "address": bd["address"], "pincode": bd.get("pincode", ""),
             "lat": bd["latitude"], "lng": bd["longitude"],
             "loc": {"type": "Point", "coordinates": [bd["longitude"], bd["latitude"]]},
-            "contactPhone": bd["contactPhone"],
+            "contactPhone": bd.get("contactPhone", ""),
             "licenseNumber": bd.get("license", ""),
             "lastStockUpdateAt": (now_dt() - timedelta(minutes=rng.randint(0, 90))).isoformat(),
-            "source": bd.get("source", "placeholder"),
-            "sizeTier": bd.get("sizeTier", "medium"),
+            "source": "real_directory",
+            "sourceAttribution": "Blood Bank Directory, Government of India (data.gov.in)",
+            "provenance": "real_directory",
+            "sizeTier": tier,
+            "componentsListed": bd.get("componentsListed", ""),
         }
         bank_docs[b_id] = b
     await db.banks.insert_many(list(bank_docs.values()))
@@ -1818,6 +2043,7 @@ async def _seed():
                 "bloodGroup": group, "component": comp, "status": "AVAILABLE",
                 "collectedOn": collected.isoformat(), "expiresOn": expires.isoformat(),
                 "reservedForRequestId": None,
+                "provenance": "simulated",
             })
 
     # Guarantee: every Mumbai bank has at least 4 each of O+, A+, B+ red cells
@@ -1832,7 +2058,7 @@ async def _seed():
                     "id": new_id("bag"), "bankId": mb["id"],
                     "bloodGroup": grp, "component": "RED_CELLS", "status": "AVAILABLE",
                     "collectedOn": collected.isoformat(), "expiresOn": expires.isoformat(),
-                    "reservedForRequestId": None,
+                    "reservedForRequestId": None, "provenance": "simulated",
                 }
                 bags.append(bag)
                 existing.append(bag)
@@ -1851,7 +2077,7 @@ async def _seed():
                 "bloodGroup": "A+", "component": "RED_CELLS", "status": "AVAILABLE",
                 "collectedOn": (now_dt() - timedelta(days=33)).isoformat(),
                 "expiresOn": (now_dt() + timedelta(days=exp_days)).isoformat(),
-                "reservedForRequestId": None,
+                "reservedForRequestId": None, "provenance": "simulated",
             })
 
     # (c) Far bank: at least 12 O- red cells and 6 O- platelets
@@ -1865,7 +2091,7 @@ async def _seed():
                 "id": new_id("bag"), "bankId": far_bank["id"],
                 "bloodGroup": "O-", "component": "RED_CELLS", "status": "AVAILABLE",
                 "collectedOn": collected.isoformat(), "expiresOn": expires.isoformat(),
-                "reservedForRequestId": None,
+                "reservedForRequestId": None, "provenance": "simulated",
             }
             bags.append(bag)
             far_o_neg_rc.append(bag)
@@ -1878,7 +2104,7 @@ async def _seed():
                 "id": new_id("bag"), "bankId": far_bank["id"],
                 "bloodGroup": "O-", "component": "PLATELETS", "status": "AVAILABLE",
                 "collectedOn": collected.isoformat(), "expiresOn": expires.isoformat(),
-                "reservedForRequestId": None,
+                "reservedForRequestId": None, "provenance": "simulated",
             }
             bags.append(bag)
             far_o_neg_pl.append(bag)
@@ -1899,7 +2125,7 @@ async def _seed():
                 "id": new_id("bag"), "bankId": target_pune["id"],
                 "bloodGroup": "O+", "component": "PLATELETS", "status": "AVAILABLE",
                 "collectedOn": collected.isoformat(), "expiresOn": expires.isoformat(),
-                "reservedForRequestId": None,
+                "reservedForRequestId": None, "provenance": "simulated",
             }
             bags.append(bag)
             pune_o_pl.append(bag)
@@ -1939,24 +2165,34 @@ async def _seed():
          "address": "Marine Drive, Mumbai 400020", "contactPhone": "+91 22 2281 0001",
          "hospitalLoc": {"type": "Point", "coordinates": [hosp_lng, hosp_lat]},
          "verified": True, "verificationStatus": "approved",
+         "provenance": "simulated",
          "authProvider": "password", "createdAt": now_iso()},
         {"id": new_id("user"), "email": "bank@demo.bloodlink", "passwordHash": demo_pw,
-         "role": "bank", "name": "City Central Blood Bank", "bankId": nearest_bank_id,
+         "role": "bank", "name": nearest_bank["name"] if nearest_bank else "Demo Bank 1",
+         "bankId": nearest_bank_id,
          "city": "Mumbai", "address": nearest_bank["address"] if nearest_bank else "",
-         "licenseNumber": "MH-BB-23917", "contactPhone": "+91 22 2265 0001",
+         "licenseNumber": nearest_bank.get("licenseNumber", "") if nearest_bank else "",
+         "contactPhone": nearest_bank.get("contactPhone", "") if nearest_bank else "",
          "verified": True, "verificationStatus": "approved",
+         "provenance": "derived",
          "authProvider": "password", "createdAt": now_iso()},
         {"id": new_id("user"), "email": "bank2@demo.bloodlink", "passwordHash": demo_pw,
-         "role": "bank", "name": "Seaview Community Blood Bank", "bankId": second_bank_id,
+         "role": "bank", "name": second_bank["name"] if second_bank else "Demo Bank 2",
+         "bankId": second_bank_id,
          "city": "Mumbai", "address": second_bank["address"] if second_bank else "",
-         "licenseNumber": "MH-BB-24105", "contactPhone": "+91 22 2642 0002",
+         "licenseNumber": second_bank.get("licenseNumber", "") if second_bank else "",
+         "contactPhone": second_bank.get("contactPhone", "") if second_bank else "",
          "verified": True, "verificationStatus": "approved",
+         "provenance": "derived",
          "authProvider": "password", "createdAt": now_iso()},
         {"id": new_id("user"), "email": "bank3@demo.bloodlink", "passwordHash": demo_pw,
-         "role": "bank", "name": "Marine Lines Hospital Blood Bank", "bankId": far_bank_id,
+         "role": "bank", "name": far_bank["name"] if far_bank else "Demo Bank 3",
+         "bankId": far_bank_id,
          "city": "Mumbai", "address": far_bank["address"] if far_bank else "",
-         "licenseNumber": "MH-BB-24210", "contactPhone": "+91 22 2838 0003",
+         "licenseNumber": far_bank.get("licenseNumber", "") if far_bank else "",
+         "contactPhone": far_bank.get("contactPhone", "") if far_bank else "",
          "verified": True, "verificationStatus": "approved",
+         "provenance": "derived",
          "authProvider": "password", "createdAt": now_iso()},
         {"id": new_id("user"), "email": "donor@demo.bloodlink", "passwordHash": demo_pw,
          "role": "donor", "name": "Aarav Kulkarni", "bloodGroup": "O+",
@@ -1964,6 +2200,7 @@ async def _seed():
          "phone": "+91 98888 11223", "availableForAlerts": True,
          "hospitalLoc": {"type": "Point", "coordinates": [hosp_lng + 0.01, hosp_lat + 0.01]},
          "verified": True, "verificationStatus": "approved",
+         "provenance": "simulated",
          "authProvider": "password", "createdAt": now_iso()},
         {"id": new_id("user"), "email": "donor2@demo.bloodlink", "passwordHash": demo_pw,
          "role": "donor", "name": "Priya Deshmukh", "bloodGroup": "O-",
@@ -1971,6 +2208,7 @@ async def _seed():
          "phone": "+91 98888 44556", "availableForAlerts": True,
          "hospitalLoc": {"type": "Point", "coordinates": [hosp_lng + 0.015, hosp_lat - 0.01]},
          "verified": True, "verificationStatus": "approved",
+         "provenance": "simulated",
          "authProvider": "password", "createdAt": now_iso()},
         {"id": new_id("user"), "email": "donor3@demo.bloodlink", "passwordHash": demo_pw,
          "role": "donor", "name": "Rahul Sharma", "bloodGroup": "A+",
@@ -1978,10 +2216,12 @@ async def _seed():
          "phone": "+91 98888 77889", "availableForAlerts": True,
          "hospitalLoc": {"type": "Point", "coordinates": [hosp_lng - 0.005, hosp_lat + 0.005]},
          "verified": True, "verificationStatus": "approved",
+         "provenance": "simulated",
          "authProvider": "password", "createdAt": now_iso()},
         {"id": new_id("user"), "email": "admin@demo.bloodlink", "passwordHash": demo_pw,
          "role": "admin", "name": "BloodLink Admin",
          "verified": True, "verificationStatus": "approved",
+         "provenance": "simulated",
          "authProvider": "password", "createdAt": now_iso()},
     ]
     await db.users.insert_many(users)
@@ -2022,6 +2262,7 @@ async def _seed():
     ])
 
     # Six requests across statuses
+    nearest_name = nearest_bank["name"] if nearest_bank else "Bank"
     def mk_req(**kwargs):
         base = {
             "id": new_id("req"), "hospitalId": hospital_user["id"],
@@ -2039,6 +2280,7 @@ async def _seed():
             "escalatedAt": None,
             "fulfilledAt": None,
             "lockedAt": None,
+            "provenance": "simulated",
             "statusHistory": [{"status": "REQUESTED", "at": now_iso(), "by": hospital_user["name"]}],
         }
         base.update(kwargs)
@@ -2056,8 +2298,8 @@ async def _seed():
                statusHistory=[
                    {"status": "REQUESTED", "at": (now_dt() - timedelta(minutes=120)).isoformat(), "by": hospital_user["name"]},
                    {"status": "MATCHED_NOTIFIED", "at": (now_dt() - timedelta(minutes=118)).isoformat(), "by": "System"},
-                   {"status": "ACCEPTED_RESERVED", "at": (now_dt() - timedelta(minutes=110)).isoformat(), "by": "City Central Blood Bank"},
-                   {"status": "DISPATCHED", "at": (now_dt() - timedelta(minutes=45)).isoformat(), "by": "City Central Blood Bank"},
+                   {"status": "ACCEPTED_RESERVED", "at": (now_dt() - timedelta(minutes=110)).isoformat(), "by": nearest_name},
+                   {"status": "DISPATCHED", "at": (now_dt() - timedelta(minutes=45)).isoformat(), "by": nearest_name},
                ]),
         mk_req(urgency="Urgent", bloodGroup="A-", units=2, status="FULFILLED",
                assignedBankId=nearest_bank_id,
@@ -2065,8 +2307,8 @@ async def _seed():
                statusHistory=[
                    {"status": "REQUESTED", "at": (now_dt() - timedelta(minutes=600)).isoformat(), "by": hospital_user["name"]},
                    {"status": "MATCHED_NOTIFIED", "at": (now_dt() - timedelta(minutes=598)).isoformat(), "by": "System"},
-                   {"status": "ACCEPTED_RESERVED", "at": (now_dt() - timedelta(minutes=580)).isoformat(), "by": "City Central Blood Bank"},
-                   {"status": "DISPATCHED", "at": (now_dt() - timedelta(minutes=520)).isoformat(), "by": "City Central Blood Bank"},
+                   {"status": "ACCEPTED_RESERVED", "at": (now_dt() - timedelta(minutes=580)).isoformat(), "by": nearest_name},
+                   {"status": "DISPATCHED", "at": (now_dt() - timedelta(minutes=520)).isoformat(), "by": nearest_name},
                    {"status": "FULFILLED", "at": (now_dt() - timedelta(minutes=500)).isoformat(), "by": hospital_user["name"]},
                ]),
         mk_req(urgency="Standard", component="WHOLE_BLOOD", units=1, status="CANCELLED",

@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState, useCallback } from "react";
 import { Link, NavLink, useNavigate } from "react-router-dom";
-import { Menu, X } from "lucide-react";
+import { Menu, X, Volume2, VolumeX } from "lucide-react";
 import BloodLinkLogo from "@/components/domain/BloodLinkLogo";
 import NotificationsBell from "@/components/domain/NotificationsBell";
 import PageContainer from "@/components/layout/PageContainer";
@@ -10,6 +10,61 @@ import { useToast } from "@/components/ui/BLToast";
 import { ROLE_HOME_PATH, ROLE_LABELS } from "@/lib/constants";
 import { initialsFromName } from "@/lib/formatters";
 import { cn } from "@/lib/utils";
+
+// ── Sound alert system (Web Audio API, no audio files) ──────────────
+function playTwoToneBeep() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    osc.frequency.setValueAtTime(660, ctx.currentTime + 0.15);
+    gain.gain.setValueAtTime(0.3, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.3);
+    osc.start(ctx.currentTime);
+    osc.stop(ctx.currentTime + 0.35);
+    setTimeout(() => ctx.close(), 500);
+  } catch { /* AudioContext unavailable */ }
+}
+
+function SoundAlertToggle() {
+  const [on, setOn] = useState(() => sessionStorage.getItem("bl_sound_alerts") === "on");
+  const toggle = () => {
+    const next = !on;
+    setOn(next);
+    sessionStorage.setItem("bl_sound_alerts", next ? "on" : "off");
+  };
+  return (
+    <div className="hidden sm:flex items-center gap-1">
+      <button
+        type="button"
+        onClick={toggle}
+        className={cn(
+          "flex items-center gap-1 px-2 py-1 rounded-full text-xs bl-transition border",
+          on
+            ? "border-teal-500/40 text-teal-400 bg-teal-500/10"
+            : "border-zinc-700 text-zinc-500 bg-transparent",
+        )}
+        data-testid="sound-alert-toggle"
+        title={on ? "Sound alerts on" : "Sound alerts off"}
+      >
+        {on ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+        <span>Sound</span>
+      </button>
+      <button
+        type="button"
+        onClick={playTwoToneBeep}
+        className="text-[10px] text-zinc-500 hover:text-zinc-300 underline"
+        data-testid="test-sound-btn"
+      >
+        Test
+      </button>
+    </div>
+  );
+}
 
 const PUBLIC_LINKS = [
   { to: "#how-it-works", label: "How it works" },
@@ -29,6 +84,7 @@ const ROLE_LINKS = {
     { to: "/bank/inventory", label: "Inventory" },
     { to: "/bank/requests", label: "Requests" },
     { to: "/bank/surplus", label: "Surplus" },
+    { to: "/bank/radar", label: "Radar" },
   ],
   donor: [
     { to: "/donor", label: "Home" },
@@ -159,6 +215,7 @@ export default function Navbar({ variant }) {
               </>
             ) : (
               <>
+                {user?.role === "bank" && <SoundAlertToggle />}
                 <NotificationsBell />
                 <div className="relative" ref={menuRef}>
                   <button
@@ -297,3 +354,4 @@ export default function Navbar({ variant }) {
 }
 
 export { ROLE_HOME_PATH };
+export { playTwoToneBeep };

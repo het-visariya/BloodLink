@@ -18,12 +18,14 @@ import BankDashboard from "@/pages/bank/BankDashboard";
 import BankInventory from "@/pages/bank/BankInventory";
 import BankRequests from "@/pages/bank/BankRequests";
 import BankSurplus from "@/pages/bank/BankSurplus";
+import BankRadar from "@/pages/bank/BankRadar";
 import DonorHome from "@/pages/donor/DonorHome";
 import AdminOverview from "@/pages/admin/AdminOverview";
 import AdminMap from "@/pages/admin/AdminMap";
 import AdminVerification from "@/pages/admin/AdminVerification";
 import AdminUsers from "@/pages/admin/AdminUsers";
 import NotificationsPage from "@/pages/NotificationsPage";
+import AboutData from "@/pages/AboutData";
 
 import { AuthProvider } from "@/hooks/useAuth";
 import { ToastProvider } from "@/components/ui/BLToast";
@@ -40,6 +42,7 @@ export default function App() {
             <Route path="/" element={<Landing />} />
             <Route path="/login" element={<Login />} />
             <Route path="/register" element={<Register />} />
+            <Route path="/about-data" element={<AboutData />} />
 
             {/* Hospital */}
             <Route
@@ -121,6 +124,14 @@ export default function App() {
               element={
                 <RouteGuard role={ROLES.BANK}>
                   <BankSurplus />
+                </RouteGuard>
+              }
+            />
+            <Route
+              path="/bank/radar"
+              element={
+                <RouteGuard role={ROLES.BANK}>
+                  <BankRadar />
                 </RouteGuard>
               }
             />

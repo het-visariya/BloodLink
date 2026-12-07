@@ -344,8 +344,9 @@ export default function RequestTracking() {
                 ) : null}
                 {bankAccepted && bags.length > 0 ? (
                   <div>
-                    <dt className="text-[13px] text-[var(--bl-text-secondary)]">
+                    <dt className="text-[13px] text-[var(--bl-text-secondary)] flex items-center gap-2">
                       Reserved units
+                      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium" style={{backgroundColor:"var(--bl-lavender-tint,#ede9fe)",color:"var(--bl-text-secondary,#64748b)"}}>Simulated inventory</span>
                     </dt>
                     <dd className="mt-1 flex flex-col gap-1">
                       {bags.map((b) => (

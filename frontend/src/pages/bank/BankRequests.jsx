@@ -13,6 +13,7 @@ import ErrorState from "@/components/ui/ErrorState";
 import StatusTimeline from "@/components/domain/StatusTimeline";
 import CountdownTimer from "@/components/domain/CountdownTimer";
 import { useAuth } from "@/hooks/useAuth";
+import { SimulatedInventoryBadge } from "@/components/domain/ProvenanceBadge";
 import { useToast } from "@/components/ui/BLToast";
 import {
   listBankRequests,
@@ -115,8 +116,8 @@ export default function BankRequests() {
   return (
     <Shell>
       <PageContainer>
-        <h1 className="text-[24px] leading-8 sm:text-[28px] sm:leading-9 font-medium">
-          Requests
+        <h1 className="text-[24px] leading-8 sm:text-[28px] sm:leading-9 font-medium flex items-center gap-2">
+          Requests <SimulatedInventoryBadge />
         </h1>
 
         {/* Tabs */}

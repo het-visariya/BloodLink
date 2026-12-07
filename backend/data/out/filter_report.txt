@@ -1,0 +1,26 @@
+Input rows: 2823
+Detected columns: {
+ "name": " Blood Bank Name",
+ "state": " State",
+ "district": " District",
+ "city": " City",
+ "address": " Address",
+ "pin": "Pincode",
+ "phone": " Contact No",
+ "mobile": " Mobile",
+ "helpline": " Helpline",
+ "category": " Category",
+ "component": " Blood Component Available",
+ "apheresis": " Apheresis",
+ "license": " License #",
+ "lat": " Latitude",
+ "lng": " Longitude",
+ "email": " Email"
+}
+Maharashtra rows: 332 of 2823 (others dropped)
+Dropped 0 empty/duplicate rows (same name + district + city)
+Valid coordinates: 327; need geocoding: 5; swapped lat/lng repaired: 0
+Showcase banks chosen: 20
+By city: {"Mumbai": 6, "Pune": 4, "Nagpur": 4, "Nashik": 3, "Chhatrapati Sambhajinagar": 3}
+By type: {"Charitable": 12, "Govt": 7, "Private": 1}
+Maharashtra banks by district (top 15): {"Mumbai": 66, "Pune": 32, "Thane": 31, "Nashik": 17, "Ahmednagar": 15, "Sangli": 14, "Kolhapur": 13, "Nagpur": 13, "Solapur": 13, "Satara": 10, "Akola": 9, "Chhatrapati Sambhajinagar": 9, "Jalgaon": 9, "Dhule": 8, "Buldhana": 7}
