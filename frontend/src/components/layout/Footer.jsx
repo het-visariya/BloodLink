@@ -81,7 +81,10 @@ export default function Footer() {
         <div className="border-t border-[var(--bl-border)] py-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
           <p className="text-[13px] text-[var(--bl-text-secondary)] max-w-xl">
             Demo uses simulated inventory data. Blood bank locations come from
-            the Government of India open data directory.
+            the Government of India open data directory. Maps ©{" "}
+            <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer" className="underline">OpenStreetMap</a> contributors.
+            Routing powered by{" "}
+            <a href="https://www.geoapify.com/" target="_blank" rel="noopener noreferrer" className="underline">Geoapify</a>.
           </p>
           <button
             type="button"

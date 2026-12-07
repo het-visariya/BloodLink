@@ -384,9 +384,23 @@ export default function MatchResults() {
                               <BLBadge variant="info">Alert sent</BLBadge>
                             ) : null}
                           </div>
-                          <div className="mt-1 text-[13px] text-[var(--bl-text-secondary)]">
+                          <div className="mt-1 text-[13px] text-[var(--bl-text-secondary)] inline-flex items-center gap-1.5 flex-wrap">
                             {formatDistanceKm(m.distanceKm)},{" "}
-                            {formatEtaMin(m.etaMinutes)}
+                            about {m.etaMinutes} min
+                            {m.etaSource === "estimate" ? (
+                              <span
+                                className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-medium border"
+                                style={{
+                                  backgroundColor: "var(--bl-lavender-tint)",
+                                  borderColor: "var(--bl-border)",
+                                  color: "var(--bl-text-secondary)",
+                                }}
+                                title="Estimated from straight-line distance"
+                                data-testid={`match-eta-estimated-${m.bank.id}`}
+                              >
+                                Estimated
+                              </span>
+                            ) : null}
                           </div>
                           <div className="mt-2 flex flex-wrap items-center gap-2">
                             <span className="text-sm text-[var(--bl-text-primary)]">

@@ -87,9 +87,11 @@ BloodLink is a production-bound web app connecting hospitals, blood banks, and v
 - Request-ID + security headers middleware
 - Global exception handler
 - Health endpoint with DB ping
+- **Geoapify routing integration** (`services/geo.py`): real driving ETA for top 5 candidate banks, with circuit breaker (3 failures → 60s pause), in-memory cache (2000 entries, 6h TTL), daily budget cap, 2.5s overall timeout, estimate fallback
+- **Geocoding script** (`scripts/geocode_banks.py`): offline batch geocoder for bank addresses, Geoapify-powered with cache, throttle, Maharashtra bounds validation
 
 ### Testing & Ops
-- 36 pytest integration tests (all passing, ~12s)
+- 46 pytest tests (36 API + 10 geo service, all passing, ~34s)
 - 14-check smoke test script (passing locally + preview)
 - CI=true yarn build succeeds with 0 warnings
 - DEPLOY.md with configuration, deployment, reset instructions

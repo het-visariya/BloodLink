@@ -648,9 +648,14 @@ async def create_request(payload: CreateRequestIn, user: dict = Depends(require_
 
 
 async def compute_matches(req: dict, radius_km: float, sort_by: str, include_alts: bool) -> list:
+    from services.geo import route_eta, batch_route_eta, estimate_eta, haversine_km as geo_haversine
+
     hospital = await db.users.find_one({"id": req["hospitalId"]})
     city = hospital.get("city") if hospital else "Mumbai"
     center = hospital.get("hospitalLoc")
+    hosp_lat = center["coordinates"][1] if center else None
+    hosp_lng = center["coordinates"][0] if center else None
+
     pipeline: List[dict]
     if center:
         pipeline = [{
@@ -673,11 +678,11 @@ async def compute_matches(req: dict, radius_km: float, sort_by: str, include_alt
         }).to_list(500)
         expiring = sum(1 for b in bags if is_expiring_soon(b["expiresOn"]))
         dist_km = (bank.get("distanceMeters", (idx + 1) * 1500) / 1000.0)
-        eta = 6 + round(dist_km * 2.2)
+        # Preliminary estimate ETA (will be replaced for top 5)
+        est = estimate_eta(dist_km)
         n = len(bags)
         enough = n >= req["units"]
 
-        # Build reason text
         if is_alt:
             reason = "Compatible alternative with units available"
         elif n == 0:
@@ -689,8 +694,6 @@ async def compute_matches(req: dict, radius_km: float, sort_by: str, include_alt
         else:
             reason = "Enough stock, close by"
 
-        # Compute score for Urgent/Standard ranking
-        # score = distance_factor + stock_ratio + expiry_bonus
         distance_factor = (1.0 / (dist_km + 1)) * 2
         stock_ratio = min(n / max(req["units"], 1), 2)
         expiry_bonus = 0.5 if expiring > 0 else 0.0
@@ -701,7 +704,8 @@ async def compute_matches(req: dict, radius_km: float, sort_by: str, include_alt
                                            "lat", "lng", "contactPhone", "lastStockUpdateAt")
                      if k in bank},
             "distanceKm": round(dist_km, 2),
-            "etaMinutes": eta,
+            "etaMinutes": est["etaMinutes"],
+            "etaSource": "estimate",
             "unitsAvailable": n,
             "expiringUnits": expiring,
             "rank": 0,
@@ -713,21 +717,60 @@ async def compute_matches(req: dict, radius_km: float, sort_by: str, include_alt
 
     exact = [await build(b, req["bloodGroup"], False, i) for i, b in enumerate(banks)]
 
+    # ── route_eta for top 5 candidates ────────────────────────────────────
+    if hosp_lat is not None and exact:
+        # Preliminary rank: sort by score descending
+        prelim = sorted(exact, key=lambda m: -m["score"])
+        # Ensure the top 3 by stock are included
+        by_stock = sorted(exact, key=lambda m: -m["unitsAvailable"])
+        top_ids = set()
+        for m in prelim[:5]:
+            top_ids.add(m["bank"]["id"])
+        for m in by_stock[:3]:
+            top_ids.add(m["bank"]["id"])
+        # Collect the candidates (at most ~8, but typically 5)
+        top5 = [m for m in exact if m["bank"]["id"] in top_ids][:5]
+
+        # Build coordinate pairs for batch call
+        pairs = []
+        for m in top5:
+            b_lat = m["bank"].get("lat")
+            b_lng = m["bank"].get("lng")
+            if b_lat and b_lng:
+                pairs.append((hosp_lat, hosp_lng, b_lat, b_lng))
+            else:
+                pairs.append(None)
+
+        # Call Geoapify concurrently with 2.5s overall timeout
+        valid_pairs = [(i, p) for i, p in enumerate(pairs) if p is not None]
+        if valid_pairs:
+            try:
+                results = await asyncio.wait_for(
+                    batch_route_eta([p for _, p in valid_pairs]),
+                    timeout=2.5,
+                )
+                for (idx, _), result in zip(valid_pairs, results):
+                    m = top5[idx]
+                    m["distanceKm"] = result["distanceKm"]
+                    m["etaMinutes"] = result["etaMinutes"]
+                    m["etaSource"] = result["source"]
+                    # Recompute score with routed distance
+                    dist_km = result["distanceKm"]
+                    distance_factor = (1.0 / (dist_km + 1)) * 2
+                    stock_ratio = min(m["unitsAvailable"] / max(req["units"], 1), 2)
+                    expiry_bonus = 0.5 if m["expiringUnits"] > 0 else 0.0
+                    m["score"] = round(distance_factor + stock_ratio + expiry_bonus, 4)
+            except asyncio.TimeoutError:
+                logger.warning("Geoapify batch_route_eta timed out for request %s", req["id"])
+
+    # ── final sort ────────────────────────────────────────────────────────
     if is_critical:
-        # Critical: rank by ETA ascending, only banks with enough stock
-        def sort_critical(xs):
-            return sorted(xs, key=lambda m: m["etaMinutes"])
-    
-        exact = sort_critical(exact)
+        exact = sorted(exact, key=lambda m: m["etaMinutes"])
     else:
-        # Urgent / Standard: score descending
-        def sort_scored(xs):
-            return sorted(xs, key=lambda m: -m["score"])
-
-        def sort_fast(xs):
-            return sorted(xs, key=lambda m: m["etaMinutes"])
-
-        exact = sort_fast(exact) if sort_by == "fastest" else sort_scored(exact)
+        if sort_by == "fastest":
+            exact = sorted(exact, key=lambda m: m["etaMinutes"])
+        else:
+            exact = sorted(exact, key=lambda m: -m["score"])
 
     alts: List[dict] = []
     if include_alts and not is_critical and sum(m["unitsAvailable"] for m in exact) == 0:
@@ -2122,4 +2165,7 @@ async def on_shutdown():
         _sweep_task.cancel()
         with suppress(asyncio.CancelledError):
             await _sweep_task
+    # Close geo HTTP client
+    from services.geo import close_client as geo_close
+    await geo_close()
     mongo.close()
